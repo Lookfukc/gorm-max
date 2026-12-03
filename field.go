@@ -134,8 +134,8 @@ func NewTyped[V any](col string) TypedField[V] { return TypedField[V]{col: col} 
 
 func (f StringField) Like(kw string) Cond          { return f.cond(" LIKE ?", "%"+kw+"%") }
 func (f StringField) NotLike(kw string) Cond       { return f.cond(" NOT LIKE ?", "%"+kw+"%") }
-func (f StringField) LikeLeft(prefix string) Cond  { return f.cond(" LIKE ?", prefix+"%") }
-func (f StringField) LikeRight(suffix string) Cond { return f.cond(" LIKE ?", "%"+suffix) }
+func (f StringField) LikeLeft(suffix string) Cond  { return f.cond(" LIKE ?", "%"+suffix) }
+func (f StringField) LikeRight(prefix string) Cond { return f.cond(" LIKE ?", prefix+"%") }
 
 // ---- 公开条件节点与组合子 ----
 

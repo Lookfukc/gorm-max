@@ -98,6 +98,8 @@ gorm-max/
 2. 嵌入结构体的类型名必须导出(gorm 的 `IsExported` 约定);
 3. `UpdateByID` 跳过零值字段(需要写零值用 `Update` + `Set`);
 4. 带 `GroupBy`/`Distinct` 的 wrapper 不建议用于 `SelectPage`;
-5. 乐观锁只对结构体更新生效,版本 0 视为未启用。
+5. 乐观锁只对结构体更新生效,版本 0 视为未启用(冲突时实体版本自动还原);
+6. `LikeLeft`/`LikeRight` 语义与 MyBatis-Plus 一致:前者 `%值`(后缀),后者 `值%`(前缀);
+7. `Update` 不接受 wrapper 上的 `Joins`/`Limit` 等子句(会显式报错而非静默忽略)。
 
 其余注意事项见各指南章节末尾。

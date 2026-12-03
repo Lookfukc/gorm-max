@@ -29,10 +29,19 @@ import (
 // 受影响行数为 0 即版本冲突,由调用方根据 RowsAffected 判断。
 // 版本值为 0 视为未启用(等价 MP 的 version == null);建议插入时显式置 1 或用 DB 默认值。
 // wrapper 的 map 更新(Update 方法)不参与乐观锁。
+// 更新 0 行(版本冲突)时,传入实体的 version 字段会被还原为旧值,
+// 不会把 +1 后的版本号泄漏给调用方导致重试时用错版本。
 func RegisterOptimisticLock(db *gorm.DB) error {
-	return db.Callback().Update().Before("gorm:update").
-		Register("gorm_max:optimistic_lock", optimisticLockCallback)
+	if err := db.Callback().Update().Before("gorm:update").
+		Register("gorm_max:optimistic_lock", optimisticLockCallback); err != nil {
+		return err
+	}
+	return db.Callback().Update().After("gorm:update").
+		Register("gorm_max:optimistic_lock_rollback", optimisticRollbackCallback)
 }
+
+// oldVersionKey 在 stmt.Settings 中暂存旧版本值,供回滚回调使用。
+type oldVersionKey struct{}
 
 func optimisticLockCallback(db *gorm.DB) {
 	stmt := db.Statement
@@ -65,6 +74,32 @@ func optimisticLockCallback(db *gorm.DB) {
 	stmt.AddClause(clause.Where{Exprs: []clause.Expression{
 		clause.Eq{Column: clause.Column{Name: vf.DBName}, Value: oldV},
 	}})
+	// 3) 暂存旧值:0 行受影响(版本冲突)时回滚实体上的 +1,避免副作用外泄
+	stmt.Settings.Store(oldVersionKey{}, oldV)
+}
+
+func optimisticRollbackCallback(db *gorm.DB) {
+	stmt := db.Statement
+	if stmt == nil || db.RowsAffected != 0 || stmt.Dest == nil {
+		return
+	}
+	v, ok := stmt.Settings.Load(oldVersionKey{})
+	if !ok {
+		return
+	}
+	oldV, ok := v.(int64)
+	if !ok {
+		return
+	}
+	vf := findTaggedField(stmt.Schema, "VERSION")
+	if vf == nil {
+		return
+	}
+	rv := reflect.Indirect(reflect.ValueOf(stmt.Dest))
+	if rv.Kind() != reflect.Struct || !rv.CanAddr() {
+		return
+	}
+	_ = vf.Set(stmt.Context, rv, oldV) // 还原失败不影响语句结果,静默
 }
 
 // findTaggedField 按 gorm 标签找字段(TagSettings 的 key 已被 gorm 转为大写)。

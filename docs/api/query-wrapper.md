@@ -96,22 +96,26 @@ func (w *QueryWrapper[T]) NotLike(f Field[T], kw string) *QueryWrapper[T]
 ### LikeLeft
 
 ```go
-func (w *QueryWrapper[T]) LikeLeft(f Field[T], prefix string) *QueryWrapper[T]
+func (w *QueryWrapper[T]) LikeLeft(f Field[T], suffix string) *QueryWrapper[T]
 ```
 
-前缀匹配:`column LIKE 'prefix%'`(可走索引)。
+左模糊(后缀匹配):`column LIKE '%suffix'`(语义与 MyBatis-Plus 的 `likeLeft` 一致,% 在左侧)。
 
 ```go
-m.NewQuery().LikeLeft(func(u *User) any { return &u.Name }, "tom") // LIKE 'tom%'
+m.NewQuery().LikeLeft(func(u *User) any { return &u.Name }, "tom") // LIKE '%tom'
 ```
 
 ### LikeRight
 
 ```go
-func (w *QueryWrapper[T]) LikeRight(f Field[T], suffix string) *QueryWrapper[T]
+func (w *QueryWrapper[T]) LikeRight(f Field[T], prefix string) *QueryWrapper[T]
 ```
 
-后缀匹配:`column LIKE '%suffix'`。
+右模糊(前缀匹配):`column LIKE 'prefix%'`(可走索引;语义与 MyBatis-Plus 的 `likeRight` 一致,% 在右侧)。
+
+```go
+m.NewQuery().LikeRight(func(u *User) any { return &u.Name }, "tom") // LIKE 'tom%'
+```
 
 ---
 

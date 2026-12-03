@@ -29,10 +29,13 @@ type resolver struct {
 
 type resolverKey struct {
 	t     reflect.Type
-	namer reflect.Type
+	namer string // namer 实例区分标识:指针类型用地址,值类型用内容;不同配置绝不共用缓存
 }
 
 var resolverCache sync.Map // resolverKey -> *resolver
+
+// timeType time.Time 的反射类型(distinctOfType 哨兵生成用)
+var timeType = reflect.TypeOf(time.Time{})
 
 func resolverOf[T any](namer schema.Namer) *resolver {
 	var zero T
@@ -43,16 +46,29 @@ func resolverOf[T any](namer schema.Namer) *resolver {
 	if t == nil {
 		panic("gorm_max: 无法确定模型类型,泛型参数不能是 nil 接口")
 	}
-	key := resolverKey{t: t}
-	if namer != nil {
-		key.namer = reflect.TypeOf(namer)
-	}
+	key := resolverKey{t: t, namer: namerKey(namer)}
 	if v, ok := resolverCache.Load(key); ok {
 		return v.(*resolver)
 	}
 	r := buildResolver(t, namer)
 	resolverCache.Store(key, r)
 	return r
+}
+
+// namerKey 生成 namer 的缓存区分标识。
+// 之前用 reflect.TypeOf(namer) 做 key:同类型不同配置的 NamingStrategy(如不同
+// TablePrefix)会命中同一个 resolver,导致表名/列名错乱。现改为:
+//   - 指针类型:类型 + 实例地址(同一 db.Config 共享实例,缓存依然命中);
+//   - 值类型:类型 + %#v 内容(同配置等价,可安全共用;不可比较类型退化为指针地址)。
+func namerKey(namer schema.Namer) string {
+	if namer == nil {
+		return ""
+	}
+	rv := reflect.ValueOf(namer)
+	if rv.Kind() == reflect.Pointer {
+		return fmt.Sprintf("%v@%p", rv.Type(), namer)
+	}
+	return fmt.Sprintf("%v@%#v", rv.Type(), namer)
 }
 
 func buildResolver(t reflect.Type, namer schema.Namer) *resolver {
@@ -104,8 +120,11 @@ func (r *resolver) resolve(sel any) *Column {
 		if out.Kind() == reflect.Interface && !out.IsNil() {
 			out = out.Elem() // 闭包返回类型是 any,先取具体值
 		}
-		if out.Kind() == reflect.Ptr && !out.IsNil() && out.Elem().Kind() != reflect.Struct {
-			// 指针写法:返回 &u.Name,按结构体内相对偏移匹配,与具体分配无关
+		if out.Kind() == reflect.Ptr && !out.IsNil() {
+			// 指针写法:返回 &u.Name,按结构体内相对偏移匹配,与具体分配无关。
+			// 不限定字段 Kind:struct 列字段(自定义时间类型如 type JSONTime time.Time 等)
+			// 同样按偏移识别;offsets 表只登记 DBName 非空的列字段,关联字段天然不会误命中,
+			// 指向结构体外部的指针偏移溢出不命中,均安全落到差分识别。
 			if off := out.Pointer() - temp.Pointer(); off < r.size {
 				if f, hit := r.offsets[off]; hit {
 					return columnOf(f)
@@ -214,8 +233,13 @@ func distinctOfType(t reflect.Type, n int) (reflect.Value, bool) {
 	case reflect.Map:
 		return reflect.MakeMapWithSize(t, n), true
 	case reflect.Struct:
-		if t == reflect.TypeOf(time.Time{}) {
+		if t == timeType {
 			return reflect.ValueOf(time.Unix(int64(n), 0).UTC()), true
+		}
+		// 命名时间类型(如 type JSONTime time.Time):底层与 time.Time 一致(结构体转换
+		// 要求底层相同),哨兵值经 Convert 落到目标类型,差分识别即可生效
+		if t.ConvertibleTo(timeType) {
+			return reflect.ValueOf(time.Unix(int64(n), 0).UTC()).Convert(t), true
 		}
 		for i := 0; i < t.NumField(); i++ { // 用首个可差分的导出字段区分
 			if !t.Field(i).IsExported() {

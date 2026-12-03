@@ -111,14 +111,16 @@ func (w *QueryWrapper[T]) NotLike(f Field[T], kw string) *QueryWrapper[T] {
 	return w.add(" NOT LIKE ?", f, "%"+kw+"%")
 }
 
-// LikeLeft 前缀匹配,如 LikeLeft(fName, "tom") → LIKE 'tom%'。
-func (w *QueryWrapper[T]) LikeLeft(f Field[T], prefix string) *QueryWrapper[T] {
-	return w.add(" LIKE ?", f, prefix+"%")
+// LikeLeft 左模糊(后缀匹配),如 LikeLeft(fName, "tom") → LIKE '%tom'。
+// 语义与 MyBatis-Plus 的 likeLeft 一致(% 在左侧);前缀匹配请用 LikeRight。
+func (w *QueryWrapper[T]) LikeLeft(f Field[T], suffix string) *QueryWrapper[T] {
+	return w.add(" LIKE ?", f, "%"+suffix)
 }
 
-// LikeRight 后缀匹配,如 LikeRight(fName, "tom") → LIKE '%tom'。
-func (w *QueryWrapper[T]) LikeRight(f Field[T], suffix string) *QueryWrapper[T] {
-	return w.add(" LIKE ?", f, "%"+suffix)
+// LikeRight 右模糊(前缀匹配),如 LikeRight(fName, "tom") → LIKE 'tom%'(可走索引)。
+// 语义与 MyBatis-Plus 的 likeRight 一致(% 在右侧)。
+func (w *QueryWrapper[T]) LikeRight(f Field[T], prefix string) *QueryWrapper[T] {
+	return w.add(" LIKE ?", f, prefix+"%")
 }
 
 func (w *QueryWrapper[T]) In(f Field[T], vals ...any) *QueryWrapper[T] {
@@ -668,6 +670,18 @@ func (w *UpdateWrapper[T]) setsMap() map[string]any {
 	return m
 }
 
+// checkUpdateUsable 校验 wrapper 上没有 Update 路径无法翻译的子句。
+// Update 只翻译 WHERE(含嵌套分组),其余子句历史上被静默丢弃,现显式报错。
+func (w *UpdateWrapper[T]) checkUpdateUsable() error {
+	switch {
+	case len(w.joins) > 0, len(w.applies) > 0, w.limit != nil, w.offset != nil,
+		len(w.groups) > 0, len(w.havings) > 0, len(w.preloads) > 0,
+		len(w.locking) > 0, len(w.selects) > 0, w.distinct:
+		return ErrUpdateClauseIgnored
+	}
+	return nil
+}
+
 // 条件方法重声明,保持链式返回 *UpdateWrapper[T](Go 方法不能带泛型参数,只能这样桥接)。
 
 func (w *UpdateWrapper[T]) Eq(f Field[T], v any) *UpdateWrapper[T] {
@@ -746,6 +760,108 @@ func (w *UpdateWrapper[T]) Or() *UpdateWrapper[T] {
 	return w
 }
 
+// LikeLeft 左模糊(后缀匹配,% 在左侧,同 MP likeLeft)。
+func (w *UpdateWrapper[T]) LikeLeft(f Field[T], suffix string) *UpdateWrapper[T] {
+	w.QueryWrapper.LikeLeft(f, suffix)
+	return w
+}
+
+// LikeRight 右模糊(前缀匹配,% 在右侧,同 MP likeRight)。
+func (w *UpdateWrapper[T]) LikeRight(f Field[T], prefix string) *UpdateWrapper[T] {
+	w.QueryWrapper.LikeRight(f, prefix)
+	return w
+}
+
+// Select 指定查询列。注意:该子句无法翻译进 UPDATE,Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Select(fs ...Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.Select(fs...)
+	return w
+}
+
+// SelectF 按字段句柄指定投影列。注意:同 Select,Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) SelectF(fs ...FieldRef) *UpdateWrapper[T] {
+	w.QueryWrapper.SelectF(fs...)
+	return w
+}
+
+// OrderByAsc 升序排序。注意:UPDATE 语句无 ORDER BY,Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) OrderByAsc(f Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.OrderByAsc(f)
+	return w
+}
+
+// OrderByDesc 降序排序。注意:同 OrderByAsc。
+func (w *UpdateWrapper[T]) OrderByDesc(f Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.OrderByDesc(f)
+	return w
+}
+
+// Order 挂载排序项(类型化)。注意:同 OrderByAsc。
+func (w *UpdateWrapper[T]) Order(ords ...Order) *UpdateWrapper[T] {
+	w.QueryWrapper.Order(ords...)
+	return w
+}
+
+// GroupBy 分组。注意:UPDATE 语句无 GROUP BY,Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) GroupBy(fs ...Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.GroupBy(fs...)
+	return w
+}
+
+// Having 手写 HAVING 片段。注意:Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Having(sql string, args ...any) *UpdateWrapper[T] {
+	w.QueryWrapper.Having(sql, args...)
+	return w
+}
+
+// Joins 原生 JOIN 片段透传。注意:UPDATE 不翻译该子句,会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Joins(joinSQL string, args ...any) *UpdateWrapper[T] {
+	w.QueryWrapper.Joins(joinSQL, args...)
+	return w
+}
+
+// Preload 关联预载。注意:Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Preload(assoc string, args ...any) *UpdateWrapper[T] {
+	w.QueryWrapper.Preload(assoc, args...)
+	return w
+}
+
+// Distinct 去重。注意:Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Distinct(fs ...Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.Distinct(fs...)
+	return w
+}
+
+// Limit 行数上限。注意:UPDATE 语句一般无 LIMIT,Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Limit(n int64) *UpdateWrapper[T] {
+	w.QueryWrapper.Limit(n)
+	return w
+}
+
+// Offset 跳过行数。注意:Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Offset(n int64) *UpdateWrapper[T] {
+	w.QueryWrapper.Offset(n)
+	return w
+}
+
+// ForUpdate 行级排他锁。注意:仅对 SELECT 有意义,Update 会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) ForUpdate(opts ...LockOption) *UpdateWrapper[T] {
+	w.QueryWrapper.ForUpdate(opts...)
+	return w
+}
+
+// ForShare 行级共享锁。注意:同 ForUpdate。
+func (w *UpdateWrapper[T]) ForShare(opts ...LockOption) *UpdateWrapper[T] {
+	w.QueryWrapper.ForShare(opts...)
+	return w
+}
+
+// Apply 直接操作 *gorm.DB。注意:Update 不执行该回调,会报 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Apply(fn func(*gorm.DB) *gorm.DB) *UpdateWrapper[T] {
+	w.QueryWrapper.Apply(fn)
+	return w
+}
+
 // AndSub 嵌套 AND 分组。
 func (w *UpdateWrapper[T]) AndSub(build func(*QueryWrapper[T]) *QueryWrapper[T]) *UpdateWrapper[T] {
 	w.QueryWrapper.AndSub(build)
@@ -766,10 +882,20 @@ func (w *UpdateWrapper[T]) NotSub(build func(*QueryWrapper[T]) *QueryWrapper[T])
 
 // Clone 深拷贝更新构造器(含 SET 与条件,语义同 QueryWrapper.Clone)。
 func (w *UpdateWrapper[T]) Clone() *UpdateWrapper[T] {
-	return &UpdateWrapper[T]{
-		QueryWrapper: *w.QueryWrapper.Clone(),
-		sets:         cloneSlice(w.sets),
+	clone := &UpdateWrapper[T]{QueryWrapper: *w.QueryWrapper.Clone()}
+	if len(w.sets) > 0 {
+		clone.sets = make([]setClause, len(w.sets))
+		for i, s := range w.sets {
+			s2 := s
+			s2.args = cloneSlice(s.args)          // args 切片独立
+			if s.incr != nil {                     // incr 指针独立,避免后续共享
+				inc := *s.incr
+				s2.incr = &inc
+			}
+			clone.sets[i] = s2
+		}
 	}
+	return clone
 }
 
 // Where 挂载公开条件节点(语义同 QueryWrapper.Where)。

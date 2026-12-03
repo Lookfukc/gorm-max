@@ -118,13 +118,14 @@ func (f TypedField[V]) Column() string
 ```go
 func (f StringField) Like(kw string) Cond          // LIKE '%kw%'
 func (f StringField) NotLike(kw string) Cond       // NOT LIKE '%kw%'
-func (f StringField) LikeLeft(prefix string) Cond  // LIKE 'prefix%'(前缀,可走索引)
-func (f StringField) LikeRight(suffix string) Cond // LIKE '%suffix'(后缀)
+func (f StringField) LikeLeft(suffix string) Cond  // LIKE '%suffix'(后缀,同 MP likeLeft)
+func (f StringField) LikeRight(prefix string) Cond // LIKE 'prefix%'(前缀,可走索引,同 MP likeRight)
 ```
 
 ```go
-q.Name.Like("tom")   // LIKE '%tom%'
-q.Name.LikeLeft("tom") // LIKE 'tom%'
+q.Name.Like("tom")     // LIKE '%tom%'
+q.Name.LikeLeft("tom") // LIKE '%tom'
+q.Name.LikeRight("tom") // LIKE 'tom%'
 ```
 
 > Like 系只在 `StringField` 上存在——对 int 字段调用 `Like` 是编译错误,这是类型化体系的价值之一。

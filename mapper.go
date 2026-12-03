@@ -14,6 +14,9 @@ var (
 	ErrFullTableDelete   = errors.New("gorm_max: 删除缺少 WHERE 条件(全表删除请用 WithAllowFullTable)")
 	ErrPrimaryKeyMissing = errors.New("gorm_max: 主键未设置")
 	ErrNoSetClause       = errors.New("gorm_max: 缺少 SET 字段,请先调用 Set/SetExpr")
+	// ErrUpdateClauseIgnored UpdateWrapper 上携带了 Update 路径无法翻译的子句。
+	// 之前这些子句被静默丢弃(joins/applies/limit 等"以为生效实则没有"),现改为显式报错。
+	ErrUpdateClauseIgnored = errors.New("gorm_max: Update 不支持 wrapper 上的 joins/applies/limit/offset/group/having/preload/lock/select 子句,请改用 Mapper.DB 手写该语句")
 )
 
 type MapperOption func(*mapperConfig)
@@ -85,6 +88,12 @@ func (m *Mapper[T]) Transaction(ctx context.Context, fn func(tx *Mapper[T]) erro
 
 func (m *Mapper[T]) session(ctx context.Context) *gorm.DB {
 	return m.db.Session(&gorm.Session{NewDB: true}).WithContext(ctx).Model(new(T))
+}
+
+// fullSession 允许全表更新/删除的会话(放开 gorm 的 AllowGlobalUpdate 防呆;
+// 此前仅放开了本库的开关,gorm 层仍会拒绝,导致 WithAllowFullTable 实际不生效)。
+func (m *Mapper[T]) fullSession(ctx context.Context) *gorm.DB {
+	return m.db.Session(&gorm.Session{NewDB: true, AllowGlobalUpdate: true}).WithContext(ctx).Model(new(T))
 }
 
 // whereSQL 取 wrapper 的 WHERE 片段,执行时注入方言转义。
@@ -164,6 +173,9 @@ func (m *Mapper[T]) UpdateByID(ctx context.Context, entity *T) (int64, error) {
 }
 
 func (m *Mapper[T]) Update(ctx context.Context, uw *UpdateWrapper[T]) (int64, error) {
+	if err := uw.checkUpdateUsable(); err != nil {
+		return 0, err
+	}
 	uw.dialect = m.db.Dialector // SET 表达式的列名转义依赖方言,须先于 setsMap
 	sets := uw.setsMap()
 	if len(sets) == 0 {
@@ -175,7 +187,7 @@ func (m *Mapper[T]) Update(ctx context.Context, uw *UpdateWrapper[T]) (int64, er
 		if !m.cfg.allowFullTable {
 			return 0, ErrFullTableUpdate
 		}
-		s = m.session(ctx)
+		s = m.fullSession(ctx)
 	} else {
 		s = m.session(ctx).Where(sql, args...)
 	}
@@ -195,7 +207,7 @@ func (m *Mapper[T]) Delete(ctx context.Context, w *QueryWrapper[T]) (int64, erro
 		if !m.cfg.allowFullTable {
 			return 0, ErrFullTableDelete
 		}
-		s = m.session(ctx)
+		s = m.fullSession(ctx)
 	} else {
 		s = m.session(ctx).Where(sql, args...)
 	}
@@ -243,25 +255,25 @@ func (m *Mapper[T]) Exists(ctx context.Context, w *QueryWrapper[T]) (bool, error
 
 // DB 返回模型作用域的全新 gorm 会话,用于 wrapper 覆盖不到的复杂查询
 // (join/窗口函数/CTE/聚合扫描等)。每次调用都是独立会话,返回值请勿保存复用。
+// 注意:此逃逸口不经过库的防全表防呆,注册了多租户插件时也不会注入租户条件。
 func (m *Mapper[T]) DB(ctx context.Context) *gorm.DB {
 	return m.db.Session(&gorm.Session{NewDB: true}).WithContext(ctx).Model(new(T))
 }
 
 func (m *Mapper[T]) SelectPage(ctx context.Context, w *QueryWrapper[T], p *Page) (*PageResult[T], error) {
 	if p == nil {
-		p = &Page{Current: 1, Size: 10}
+		p = &Page{}
 	}
+	np := p.normalized() // Current<1 → 1;Size<1 → 默认 10(负数不再进 SQL)
 	total, err := m.SelectCount(ctx, w)
 	if err != nil {
 		return nil, err
 	}
-	res := &PageResult[T]{Total: total, Current: p.Current, Size: p.Size}
-	if p.Size > 0 {
-		res.Pages = (total + p.Size - 1) / p.Size
-	}
+	res := &PageResult[T]{Total: total, Current: np.Current, Size: np.Size}
 	if total > 0 {
+		res.Pages = (total + np.Size - 1) / np.Size
 		var records []*T
-		s := m.apply(m.session(ctx), w).Limit(int(p.Size)).Offset(int(p.offset()))
+		s := m.apply(m.session(ctx), w).Limit(int(np.Size)).Offset(int(np.offset()))
 		if err := s.Find(&records).Error; err != nil {
 			return nil, err
 		}

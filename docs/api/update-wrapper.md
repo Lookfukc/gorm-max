@@ -18,6 +18,7 @@ n, err := m.Update(ctx, m.NewUpdate().
 ```
 
 > 无 SET → `ErrNoSetClause`;无 WHERE → `ErrFullTableUpdate`(除非 `WithAllowFullTable`)。
+> wrapper 上携带 `Joins`/`Apply`/`Limit`/`Offset`/`GroupBy`/`Having`/`Preload`/`Select`/`Distinct`/行锁等 **UPDATE 无法翻译的子句**时 → `ErrUpdateClauseIgnored`(显式报错,不做静默丢弃)。这些方法在 UpdateWrapper 上同样有桥接版本(链式不断链),仅用于让编译期类型保持一致。
 
 ---
 
@@ -105,6 +106,7 @@ uw.SetItems(q.NickName.SetTo("n1"), q.Age.Incr(1))
 | `Lt(f, v)` / `Le(f, v)` | `column < ?` / `column <= ?` |
 | `IsNull(f)` / `IsNotNull(f)` | `column IS NULL` / `IS NOT NULL` |
 | `Like(f, kw)` / `NotLike(f, kw)` | `LIKE '%kw%'` / `NOT LIKE '%kw%'` |
+| `LikeLeft(f, suffix)` / `LikeRight(f, prefix)` | `LIKE '%suffix'` / `LIKE 'prefix%'`(同 MP) |
 | `In(f, vals...)` / `NotIn(f, vals...)` | `IN (...)` / `NOT IN (...)`(空切片 panic) |
 | `Between(f, a, b)` / `NotBetween(f, a, b)` | `BETWEEN ? AND ?` / `NOT BETWEEN ? AND ?` |
 | `Or()` | 下一个条件改用 OR 连接 |
