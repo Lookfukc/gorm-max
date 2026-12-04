@@ -1,10 +1,10 @@
-// Package plugin 提供 MyBatis-Plus 风格的 GORM 插件(乐观锁、多租户)。
+// Package plugin 提供 GORM 扩展插件，包括乐观锁与多租户隔离。
 //
-// 打开数据库后注册一次,作用于该 *gorm.DB 的所有会话:
+// 在打开 *gorm.DB 后注册一次即可作用于所有会话：
 //
 //	db, _ := gorm.Open(...)
-//	plugin.RegisterOptimisticLock(db)          // 乐观锁
-//	plugin.RegisterTenant(db)                  // 多租户
+//	_ = plugin.RegisterOptimisticLock(db)
+//	_ = plugin.RegisterTenant(db)
 package plugin
 
 import (
@@ -16,21 +16,11 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-// RegisterOptimisticLock 注册乐观锁插件(对应 MP 的 @Version)。
+// RegisterOptimisticLock 注册乐观锁插件。
 //
-// 约定:实体版本字段加 gorm:"version" 标签,如:
-//
-//	Version int `gorm:"version"`
-//
-// 行为:以结构体为目标的更新(UpdateByID/SaveOrUpdate)自动改写为
-//
-//	SET version = 旧值 + 1 ... WHERE id = ? AND version = 旧值
-//
-// 受影响行数为 0 即版本冲突,由调用方根据 RowsAffected 判断。
-// 版本值为 0 视为未启用(等价 MP 的 version == null);建议插入时显式置 1 或用 DB 默认值。
-// wrapper 的 map 更新(Update 方法)不参与乐观锁。
-// 更新 0 行(版本冲突)时,传入实体的 version 字段会被还原为旧值,
-// 不会把 +1 后的版本号泄漏给调用方导致重试时用错版本。
+// 模型中标注 gorm:"version" 的整型字段将自动参与乐观锁控制：以结构体为目标的更新
+// 会自动附加 WHERE version = 旧值 并将版本号递增；若受影响行数为 0（发生版本冲突），
+// 实体上的版本号会还原为旧值。版本号为 0 时视为未启用，map 更新不参与乐观锁。
 func RegisterOptimisticLock(db *gorm.DB) error {
 	if err := db.Callback().Update().Before("gorm:update").
 		Register("gorm_max:optimistic_lock", optimisticLockCallback); err != nil {
@@ -40,7 +30,6 @@ func RegisterOptimisticLock(db *gorm.DB) error {
 		Register("gorm_max:optimistic_lock_rollback", optimisticRollbackCallback)
 }
 
-// oldVersionKey 在 stmt.Settings 中暂存旧版本值,供回滚回调使用。
 type oldVersionKey struct{}
 
 func optimisticLockCallback(db *gorm.DB) {
@@ -50,7 +39,7 @@ func optimisticLockCallback(db *gorm.DB) {
 	}
 	rv := reflect.Indirect(reflect.ValueOf(stmt.Dest))
 	if rv.Kind() != reflect.Struct || !rv.CanAddr() {
-		return // 仅结构体目标;map/slice 更新不参与
+		return
 	}
 	vf := findTaggedField(stmt.Schema, "VERSION")
 	if vf == nil {
@@ -58,23 +47,20 @@ func optimisticLockCallback(db *gorm.DB) {
 	}
 	old, zero := vf.ValueOf(stmt.Context, rv)
 	if zero {
-		return // 版本 0 视为未启用
+		return
 	}
 	oldV, err := toInt64(old)
 	if err != nil {
 		db.AddError(err)
 		return
 	}
-	// 1) 目标版本 +1,gorm 构建结构体更新时会把它并入 SET
 	if err := vf.Set(stmt.Context, rv, oldV+1); err != nil {
 		db.AddError(err)
 		return
 	}
-	// 2) 追加 WHERE version = 旧值
 	stmt.AddClause(clause.Where{Exprs: []clause.Expression{
 		clause.Eq{Column: clause.Column{Name: vf.DBName}, Value: oldV},
 	}})
-	// 3) 暂存旧值:0 行受影响(版本冲突)时回滚实体上的 +1,避免副作用外泄
 	stmt.Settings.Store(oldVersionKey{}, oldV)
 }
 
@@ -99,10 +85,9 @@ func optimisticRollbackCallback(db *gorm.DB) {
 	if rv.Kind() != reflect.Struct || !rv.CanAddr() {
 		return
 	}
-	_ = vf.Set(stmt.Context, rv, oldV) // 还原失败不影响语句结果,静默
+	_ = vf.Set(stmt.Context, rv, oldV)
 }
 
-// findTaggedField 按 gorm 标签找字段(TagSettings 的 key 已被 gorm 转为大写)。
 func findTaggedField(s *schema.Schema, tagKey string) *schema.Field {
 	for _, f := range s.Fields {
 		if v, ok := f.TagSettings[tagKey]; ok && v != "" && v != "FALSE" {

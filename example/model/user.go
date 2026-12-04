@@ -1,4 +1,4 @@
-// Package model 示例实体。真实项目里模型通常独立成包,便于 codegen 引用。
+// Package model 定义示例数据模型。
 package model
 
 import (
@@ -7,7 +7,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// User 示例模型。
+// User 示例用户模型。
 type User struct {
 	ID        int64  `gorm:"primaryKey"`
 	Name      string `gorm:"size:64;index"`
@@ -15,5 +15,5 @@ type User struct {
 	Email     string
 	CreatedAt time.Time
 	UpdatedAt time.Time
-	DeletedAt gorm.DeletedAt `gorm:"index"` // 逻辑删除,等价 MP 的 @TableLogic
+	DeletedAt gorm.DeletedAt `gorm:"index"`
 }

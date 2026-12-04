@@ -7,8 +7,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Field 字段选择器:闭包形式读写模型字段。
-// 推荐 return &u.Name(指针写法,识别 O(1));return u.Name 亦可。
+// Field 是字段选择器，以闭包形式引用模型字段。
+// 推荐使用指针写法 return &u.Name，可按内存偏移直接定位；值写法 return u.Name 同样支持。
 type Field[T any] func(*T) any
 
 type logic uint8
@@ -19,10 +19,10 @@ const (
 )
 
 type cond[T any] struct {
-	logic  logic            // 与前一条的连接方式
-	sub    *QueryWrapper[T] // 嵌套分组,非空时忽略 op/col/vals
-	negate bool             // 分组取反(NOT (...))
-	op     string           // 含占位符的 SQL 片段,如 " = ?" / " IN (?,?)"
+	logic  logic
+	sub    *QueryWrapper[T] // 非 nil 时为嵌套分组，忽略 op/col/vals
+	negate bool             // 分组整体取反
+	op     string           // 含占位符的 SQL 片段
 	col    *Column
 	vals   []any
 }
@@ -45,11 +45,11 @@ func cloneSlice[S ~[]E, E any](s S) S {
 	return out
 }
 
-// QueryWrapper 查询条件构造器。
-// 注意:非并发安全,不要跨 goroutine 复用同一个实例。
+// QueryWrapper 是查询条件构造器，负责组装 WHERE、投影、排序、分组、JOIN 等子句。
+// 实例非并发安全，不应跨 goroutine 复用；需要分叉时使用 Clone。
 type QueryWrapper[T any] struct {
 	res          *resolver
-	dialect      gorm.Dialector // 由 Mapper 执行时注入,用于列名转义
+	dialect      gorm.Dialector // 由 Mapper 在执行前注入，用于列名转义
 	conds        []cond[T]
 	selects      []*Column
 	orders       []order
@@ -86,47 +86,62 @@ type joinClause struct {
 	args []any
 }
 
-// NewQuery 独立创建(默认 snake_case 命名);在 Mapper/Service 上请用 NewQuery 方法。
+// NewQuery 使用默认 snake_case 命名策略创建查询构造器。
+// 通过 Mapper 或 Service 操作时，应改用它们的 NewQuery 方法以保持命名策略一致。
 func NewQuery[T any]() *QueryWrapper[T] {
 	return &QueryWrapper[T]{res: resolverOf[T](nil)}
 }
 
-// ---- 基础条件 ----
-
+// Eq 添加等于条件。
 func (w *QueryWrapper[T]) Eq(f Field[T], v any) *QueryWrapper[T] { return w.add(" = ?", f, v) }
+
+// Ne 添加不等于条件。
 func (w *QueryWrapper[T]) Ne(f Field[T], v any) *QueryWrapper[T] { return w.add(" <> ?", f, v) }
+
+// Gt 添加大于条件。
 func (w *QueryWrapper[T]) Gt(f Field[T], v any) *QueryWrapper[T] { return w.add(" > ?", f, v) }
+
+// Ge 添加大于等于条件。
 func (w *QueryWrapper[T]) Ge(f Field[T], v any) *QueryWrapper[T] { return w.add(" >= ?", f, v) }
+
+// Lt 添加小于条件。
 func (w *QueryWrapper[T]) Lt(f Field[T], v any) *QueryWrapper[T] { return w.add(" < ?", f, v) }
+
+// Le 添加小于等于条件。
 func (w *QueryWrapper[T]) Le(f Field[T], v any) *QueryWrapper[T] { return w.add(" <= ?", f, v) }
 
-func (w *QueryWrapper[T]) IsNull(f Field[T]) *QueryWrapper[T]    { return w.add(" IS NULL", f) }
+// IsNull 添加 IS NULL 条件。
+func (w *QueryWrapper[T]) IsNull(f Field[T]) *QueryWrapper[T] { return w.add(" IS NULL", f) }
+
+// IsNotNull 添加 IS NOT NULL 条件。
 func (w *QueryWrapper[T]) IsNotNull(f Field[T]) *QueryWrapper[T] { return w.add(" IS NOT NULL", f) }
 
+// Like 添加包含匹配条件（LIKE '%kw%'）。
 func (w *QueryWrapper[T]) Like(f Field[T], kw string) *QueryWrapper[T] {
 	return w.add(" LIKE ?", f, "%"+kw+"%")
 }
 
+// NotLike 添加反向包含匹配条件（NOT LIKE '%kw%'）。
 func (w *QueryWrapper[T]) NotLike(f Field[T], kw string) *QueryWrapper[T] {
 	return w.add(" NOT LIKE ?", f, "%"+kw+"%")
 }
 
-// LikeLeft 左模糊(后缀匹配),如 LikeLeft(fName, "tom") → LIKE '%tom'。
-// 语义与 MyBatis-Plus 的 likeLeft 一致(% 在左侧);前缀匹配请用 LikeRight。
+// LikeLeft 添加后缀匹配条件（LIKE '%suffix'），通配符在左侧。
 func (w *QueryWrapper[T]) LikeLeft(f Field[T], suffix string) *QueryWrapper[T] {
 	return w.add(" LIKE ?", f, "%"+suffix)
 }
 
-// LikeRight 右模糊(前缀匹配),如 LikeRight(fName, "tom") → LIKE 'tom%'(可走索引)。
-// 语义与 MyBatis-Plus 的 likeRight 一致(% 在右侧)。
+// LikeRight 添加前缀匹配条件（LIKE 'prefix%'），通配符在右侧。
 func (w *QueryWrapper[T]) LikeRight(f Field[T], prefix string) *QueryWrapper[T] {
 	return w.add(" LIKE ?", f, prefix+"%")
 }
 
+// In 添加 IN 条件，vals 不能为空。
 func (w *QueryWrapper[T]) In(f Field[T], vals ...any) *QueryWrapper[T] {
 	return w.addIn(" IN ", f, vals)
 }
 
+// NotIn 添加 NOT IN 条件，vals 不能为空。
 func (w *QueryWrapper[T]) NotIn(f Field[T], vals ...any) *QueryWrapper[T] {
 	return w.addIn(" NOT IN ", f, vals)
 }
@@ -138,43 +153,39 @@ func (w *QueryWrapper[T]) addIn(op string, f Field[T], vals []any) *QueryWrapper
 	return w.add(op+placeholders(len(vals)), f, vals...)
 }
 
+// Between 添加区间条件（BETWEEN a AND b，闭区间）。
 func (w *QueryWrapper[T]) Between(f Field[T], a, b any) *QueryWrapper[T] {
 	return w.add(" BETWEEN ? AND ?", f, a, b)
 }
 
+// NotBetween 添加反向区间条件（NOT BETWEEN a AND b）。
 func (w *QueryWrapper[T]) NotBetween(f Field[T], a, b any) *QueryWrapper[T] {
 	return w.add(" NOT BETWEEN ? AND ?", f, a, b)
 }
 
-// ---- 连接与嵌套 ----
-
-// Or 下一个条件改用 OR 连接(MP 的 .or())。
+// Or 将下一个条件改为 OR 连接。
 func (w *QueryWrapper[T]) Or() *QueryWrapper[T] {
 	w.pendingOr = true
 	return w
 }
 
-// AndSub 嵌套 AND 分组。
+// AndSub 添加 AND 嵌套分组。
 func (w *QueryWrapper[T]) AndSub(build func(*QueryWrapper[T]) *QueryWrapper[T]) *QueryWrapper[T] {
 	return w.addSub(logicAnd, build)
 }
 
-// OrSub 嵌套 OR 分组。
+// OrSub 添加 OR 嵌套分组。
 func (w *QueryWrapper[T]) OrSub(build func(*QueryWrapper[T]) *QueryWrapper[T]) *QueryWrapper[T] {
 	return w.addSub(logicOr, build)
 }
 
-// NotSub 嵌套 NOT 分组:NOT (组内条件,默认 AND 连接):
-//
-//	w.NotSub(func(q *QueryWrapper[User]) *QueryWrapper[User] {
-//		return q.Eq(fStatus, 0).Gt(fAge, 60)
-//	}) // → NOT (status = 0 AND age > 60)
+// NotSub 添加取反的嵌套分组，组内条件以 AND 连接：NOT (a AND b)。
 func (w *QueryWrapper[T]) NotSub(build func(*QueryWrapper[T]) *QueryWrapper[T]) *QueryWrapper[T] {
 	sub := &QueryWrapper[T]{res: w.res, dialect: w.dialect}
 	if build != nil {
 		build(sub)
 	}
-	if len(sub.conds) == 0 { // 空分组直接忽略
+	if len(sub.conds) == 0 {
 		return w
 	}
 	w.conds = append(w.conds, cond[T]{logic: w.takeLogic(logicAnd), sub: sub, negate: true})
@@ -186,16 +197,14 @@ func (w *QueryWrapper[T]) addSub(l logic, build func(*QueryWrapper[T]) *QueryWra
 	if build != nil {
 		build(sub)
 	}
-	if len(sub.conds) == 0 { // 空分组直接忽略
+	if len(sub.conds) == 0 {
 		return w
 	}
 	w.conds = append(w.conds, cond[T]{logic: w.takeLogic(l), sub: sub})
 	return w
 }
 
-// ---- 投影 / 排序 / 逃逸口 ----
-
-// Select 指定查询列,不调用则默认所有列。
+// Select 指定查询列；未调用时查询所有列。
 func (w *QueryWrapper[T]) Select(fs ...Field[T]) *QueryWrapper[T] {
 	for _, f := range fs {
 		w.selects = append(w.selects, w.res.resolve(f))
@@ -203,11 +212,13 @@ func (w *QueryWrapper[T]) Select(fs ...Field[T]) *QueryWrapper[T] {
 	return w
 }
 
-func (w *QueryWrapper[T]) OrderByAsc(f Field[T]) *QueryWrapper[T]  { return w.addOrder(f, "ASC") }
+// OrderByAsc 添加升序排序。
+func (w *QueryWrapper[T]) OrderByAsc(f Field[T]) *QueryWrapper[T] { return w.addOrder(f, "ASC") }
+
+// OrderByDesc 添加降序排序。
 func (w *QueryWrapper[T]) OrderByDesc(f Field[T]) *QueryWrapper[T] { return w.addOrder(f, "DESC") }
 
-// GroupBy 分组(列名经字段选择器解析与方言转义)。
-// 注意:带 GROUP BY 的 wrapper 不要用于 SelectPage/SelectCount,分组下的计数语义会变。
+// GroupBy 添加分组列。带分组的构造器不应用于 SelectPage 或 SelectCount。
 func (w *QueryWrapper[T]) GroupBy(fs ...Field[T]) *QueryWrapper[T] {
 	for _, f := range fs {
 		w.groups = append(w.groups, w.res.resolve(f))
@@ -215,30 +226,19 @@ func (w *QueryWrapper[T]) GroupBy(fs ...Field[T]) *QueryWrapper[T] {
 	return w
 }
 
-// Having 手写 HAVING 片段(聚合表达式无法用字段选择器表达,对应 MP 的 having(sql, params))。
-// sql 为开发者提供的片段,值一律走占位符:
-//
-//	w.GroupBy(fName).Having("COUNT(*) > ?", 1)
+// Having 添加原生 HAVING 片段，参数使用占位符，例如 Having("COUNT(*) > ?", 1)。
 func (w *QueryWrapper[T]) Having(sql string, args ...any) *QueryWrapper[T] {
 	w.havings = append(w.havings, havingClause{sql: sql, args: args})
 	return w
 }
 
-// Apply 直接操作 *gorm.DB,处理 wrapper 覆盖不到的场景(join/锁/原生片段等)。
+// Apply 注册对底层 *gorm.DB 的自定义处理函数，用于构造器未覆盖的场景。
 func (w *QueryWrapper[T]) Apply(fn func(*gorm.DB) *gorm.DB) *QueryWrapper[T] {
 	w.applies = append(w.applies, fn)
 	return w
 }
 
-// ---- JOIN / 去重 ----
-
-// Joins 原生 JOIN 片段透传,值走占位符,可多次调用叠加;传关系字段名时行为同 gorm 的关联 Join:
-//
-//	w.Joins("LEFT JOIN test_profiles p ON p.id = test_users.profile_id")
-//	w.Joins("INNER JOIN orders o ON o.user_id = test_users.id AND o.amount > ?", 100)
-//	w.Joins("Profile") // 关联 Join
-//
-// 关联表的过滤条件可内联在 JOIN 片段里(如上),或用 Apply 追加。
+// Joins 添加原生 JOIN 子句，参数使用占位符；传入关联字段名时行为与 GORM 的关联 Join 一致。
 func (w *QueryWrapper[T]) Joins(joinSQL string, args ...any) *QueryWrapper[T] {
 	if joinSQL == "" {
 		panic("gorm_max: Joins 片段不能为空")
@@ -247,9 +247,8 @@ func (w *QueryWrapper[T]) Joins(joinSQL string, args ...any) *QueryWrapper[T] {
 	return w
 }
 
-// Distinct 去重。无参:SELECT DISTINCT 全部列;有参:SELECT DISTINCT 指定列(字段选择器)。
-// 与 Select 同用且有参时,列以 Distinct 为准。
-// 注意:配合 SelectPage/SelectCount 时的计数语义以 gorm 行为为准,慎用(同 GroupBy)。
+// Distinct 启用去重；传入字段时仅对指定列去重，未传字段时对所有列去重。
+// 启用去重的构造器不应用于 SelectPage 或 SelectCount。
 func (w *QueryWrapper[T]) Distinct(fs ...Field[T]) *QueryWrapper[T] {
 	w.distinct = true
 	for _, f := range fs {
@@ -258,16 +257,7 @@ func (w *QueryWrapper[T]) Distinct(fs ...Field[T]) *QueryWrapper[T] {
 	return w
 }
 
-// ---- 关联预载 ----
-
-// Preload 关联预载(透传 gorm),assoc 为模型的关系字段名(Go 字段名,非列名)。
-// 支持嵌套与条件:
-//
-//	w.Preload("Profile")
-//	w.Preload("Orders", "state <> ?", "cancelled")
-//	w.Preload("Orders.Items")
-//
-// 同一关联多次调用时,后者的条件覆盖前者(gorm 的 Preloads 是 map)。
+// Preload 添加关联预载，assoc 为模型的关联字段名，args 为预载条件。
 func (w *QueryWrapper[T]) Preload(assoc string, args ...any) *QueryWrapper[T] {
 	if assoc == "" {
 		panic("gorm_max: Preload 关联名不能为空")
@@ -276,13 +266,7 @@ func (w *QueryWrapper[T]) Preload(assoc string, args ...any) *QueryWrapper[T] {
 	return w
 }
 
-// ---- 行数截断 ----
-
-// Limit 返回行数上限,独立于 SelectPage 的轻量截断(如"取最新 N 条"):
-//
-//	m.SelectList(ctx, m.NewQuery().OrderByDesc(fID).Limit(10))
-//
-// n 为负数 panic;0 合法(返回空)。与 SelectPage 同用时,分页参数覆盖 Limit/Offset。
+// Limit 限制返回行数，n 不能为负数；与 SelectPage 同用时以分页参数为准。
 func (w *QueryWrapper[T]) Limit(n int64) *QueryWrapper[T] {
 	if n < 0 {
 		panic("gorm_max: Limit 不能为负数")
@@ -291,7 +275,7 @@ func (w *QueryWrapper[T]) Limit(n int64) *QueryWrapper[T] {
 	return w
 }
 
-// Offset 跳过的行数,一般与 Limit 同用(MySQL/SQLite 语法要求 OFFSET 必须跟在 LIMIT 后)。
+// Offset 设置跳过的行数，n 不能为负数。
 func (w *QueryWrapper[T]) Offset(n int64) *QueryWrapper[T] {
 	if n < 0 {
 		panic("gorm_max: Offset 不能为负数")
@@ -300,26 +284,22 @@ func (w *QueryWrapper[T]) Offset(n int64) *QueryWrapper[T] {
 	return w
 }
 
-// ---- 行锁 ----
-
-// LockOption 行锁修饰项。
+// LockOption 表示行锁的修饰选项。
 type LockOption string
 
 const (
-	// LockNoWait 锁冲突时不等待,立即报错。
+	// LockNoWait 表示锁冲突时立即返回错误而不等待。
 	LockNoWait LockOption = "NOWAIT"
-	// LockSkipLocked 跳过已被其他事务锁定的行。
+	// LockSkipLocked 表示跳过已被其他事务锁定的行。
 	LockSkipLocked LockOption = "SKIP LOCKED"
 )
 
-// ForUpdate 行级排他锁(SELECT ... FOR UPDATE),必须在事务内使用才有意义。
-// MySQL/PostgreSQL/SQL Server/Oracle 支持;SQLite 不支持(仅可验证 SQL 生成)。
-// 不适用于带 GroupBy 的聚合查询(数据库会报错);配合 SelectPage 时 count 语句也会带锁。
+// ForUpdate 添加行级排他锁（FOR UPDATE），需在事务内使用。
 func (w *QueryWrapper[T]) ForUpdate(opts ...LockOption) *QueryWrapper[T] {
 	return w.addLock(clause.LockingStrengthUpdate, opts)
 }
 
-// ForShare 行级共享锁(SELECT ... FOR SHARE),语义同 ForUpdate,锁模式为共享。
+// ForShare 添加行级共享锁（FOR SHARE），需在事务内使用。
 func (w *QueryWrapper[T]) ForShare(opts ...LockOption) *QueryWrapper[T] {
 	return w.addLock(clause.LockingStrengthShare, opts)
 }
@@ -335,8 +315,6 @@ func (w *QueryWrapper[T]) addLock(strength string, opts []LockOption) *QueryWrap
 	w.locking = append(w.locking, lk)
 	return w
 }
-
-// ---- 内部 ----
 
 func (w *QueryWrapper[T]) add(op string, f Field[T], vals ...any) *QueryWrapper[T] {
 	w.conds = append(w.conds, cond[T]{logic: w.takeLogic(logicAnd), op: op, col: w.res.resolve(f), vals: vals})
@@ -390,7 +368,7 @@ func (w *QueryWrapper[T]) writeConds(sb *strings.Builder, args *[]any, conds []c
 	}
 }
 
-// colName 无 JOIN 时用裸列名;有 JOIN 时带表名限定,防多表同名列歧义。
+// colName 在存在 JOIN 时为列名添加表名前缀，避免多表同名列歧义。
 func (w *QueryWrapper[T]) colName(c *Column) string {
 	if len(w.joins) > 0 && w.res.table != "" {
 		return w.res.table + "." + c.Name
@@ -398,7 +376,6 @@ func (w *QueryWrapper[T]) colName(c *Column) string {
 	return c.Name
 }
 
-// writeCol 列名经方言转义(反引号/双引号),防保留字与注入。
 func (w *QueryWrapper[T]) writeCol(sb *strings.Builder, name string) {
 	if w.dialect != nil {
 		w.dialect.QuoteTo(sb, name)
@@ -421,8 +398,6 @@ func (w *QueryWrapper[T]) buildSelectSQL() string {
 	return sb.String()
 }
 
-// buildSelectWithDistinct 组装 SELECT 投影(含 DISTINCT 标志),列名经方言转义;
-// 整体作为裸片段交给 gorm 的 Select 渲染。
 func (w *QueryWrapper[T]) buildSelectWithDistinct() string {
 	sel := w.buildSelectSQL()
 	if !w.distinct {
@@ -459,7 +434,6 @@ func (w *QueryWrapper[T]) buildGroupSQL() string {
 	return sb.String()
 }
 
-// buildHavingSQL 多个片段用 AND 连接,各自加括号防优先级问题。
 func (w *QueryWrapper[T]) buildHavingSQL() (string, []any) {
 	if len(w.havings) == 0 {
 		return "", nil
@@ -493,14 +467,7 @@ func (w *QueryWrapper[T]) buildOrderSQL() []string {
 	return out
 }
 
-// ---- Clone ----
-
-// Clone 深拷贝 wrapper(含嵌套分组),用于复用基础条件:
-//
-//	base := m.NewQuery().Eq(fStatus, 1)
-//	w := base.Clone().Like(fName, "tom") // base 不受影响
-//
-// resolver 为不可变共享;克隆是纯数据复制,可安全并发使用(各自独立)。
+// Clone 返回构造器的深拷贝，包含全部条件与嵌套分组，可用于复用基础条件。
 func (w *QueryWrapper[T]) Clone() *QueryWrapper[T] {
 	clone := &QueryWrapper[T]{
 		res:          w.res,
@@ -520,19 +487,13 @@ func (w *QueryWrapper[T]) Clone() *QueryWrapper[T] {
 	if len(w.conds) > 0 {
 		clone.conds = make([]cond[T], len(w.conds))
 		for i, c := range w.conds {
-			clone.conds[i] = c.clone() // 嵌套分组递归深拷贝
+			clone.conds[i] = c.clone()
 		}
 	}
 	return clone
 }
 
-// ---- 类型化字段接入口(M5 字段体系,与闭包 API 可混用) ----
-
-// Where 挂载公开条件节点,顶层平铺彼此 AND,分组用 And/Or/Not 组合:
-//
-//	w.Where(f.Name.Like("tom"), f.Age.Gt(10), Or(f.Age.Lt(5), f.ID.Gt(100)))
-//
-// Or() 开关后的第一个 Where 条件同样以 OR 接入(与闭包方法语义一致)。
+// Where 挂载类型化条件节点，多个条件默认以 AND 连接，分组通过 And、Or、Not 组合。
 func (w *QueryWrapper[T]) Where(conds ...Cond) *QueryWrapper[T] {
 	for i, c := range conds {
 		ic := condFrom[T](c)
@@ -545,7 +506,7 @@ func (w *QueryWrapper[T]) Where(conds ...Cond) *QueryWrapper[T] {
 	return w
 }
 
-// Order 挂载排序项:f.ID.Desc(), f.Name.Asc()。
+// Order 挂载类型化排序项，例如 Order(q.ID.Desc(), q.Name.Asc())。
 func (w *QueryWrapper[T]) Order(ords ...Order) *QueryWrapper[T] {
 	for _, o := range ords {
 		dir := "ASC"
@@ -557,7 +518,7 @@ func (w *QueryWrapper[T]) Order(ords ...Order) *QueryWrapper[T] {
 	return w
 }
 
-// SelectF 按字段句柄指定投影列(闭包写法用 Select)。
+// SelectF 按类型化字段句柄指定查询列。
 func (w *QueryWrapper[T]) SelectF(fs ...FieldRef) *QueryWrapper[T] {
 	for _, f := range fs {
 		w.selects = append(w.selects, &Column{Name: f.Column()})
@@ -565,7 +526,7 @@ func (w *QueryWrapper[T]) SelectF(fs ...FieldRef) *QueryWrapper[T] {
 	return w
 }
 
-// condFrom 把公开条件节点递归转换为内部渲染结构。
+// condFrom 将公开条件节点递归转换为内部渲染结构。
 func condFrom[T any](c Cond) cond[T] {
 	if len(c.sub) > 0 {
 		sub := &QueryWrapper[T]{}
@@ -581,48 +542,48 @@ func condFrom[T any](c Cond) cond[T] {
 	return cond[T]{op: c.op, col: &Column{Name: c.col}, vals: c.vals}
 }
 
-// ---- UpdateWrapper:SET + WHERE ----
-
 type setClause struct {
 	col  string
 	val  any
-	expr string // 非空则走 gorm.Expr(裸片段,由开发者保证语法)
+	expr string
 	args []any
-	incr *incrAction // 非空则按列自引用表达式渲染(列名执行时经方言转义)
+	incr *incrAction
 }
 
-// incrAction 自增/自减动作,由 Incr/Decr 使用。
+// incrAction 表示自增或自减动作。
 type incrAction struct {
-	neg bool // true = 自减
+	neg bool
 	n   int64
 }
 
-// UpdateWrapper 更新条件构造器(条件方法与 QueryWrapper 一致,返回自身类型)。
+// UpdateWrapper 是更新构造器，在 QueryWrapper 的条件能力之上增加 SET 子句的构造。
+// 实例非并发安全，不应跨 goroutine 复用；需要分叉时使用 Clone。
 type UpdateWrapper[T any] struct {
 	QueryWrapper[T]
 	sets []setClause
 }
 
-// NewUpdate 独立创建;在 Mapper/Service 上请用 NewUpdate 方法。
+// NewUpdate 使用默认 snake_case 命名策略创建更新构造器。
+// 通过 Mapper 或 Service 操作时，应改用它们的 NewUpdate 方法以保持命名策略一致。
 func NewUpdate[T any]() *UpdateWrapper[T] {
 	return &UpdateWrapper[T]{QueryWrapper: *NewQuery[T]()}
 }
 
+// Set 设置字段值为 v。
 func (w *UpdateWrapper[T]) Set(f Field[T], v any) *UpdateWrapper[T] {
 	c := w.res.resolve(f)
 	w.sets = append(w.sets, setClause{col: c.Name, val: v})
 	return w
 }
 
-// SetExpr 表达式赋值,如 w.SetExpr(fAge, "age + ?", 1)。
+// SetExpr 将字段设置为表达式，例如 SetExpr(fAge, "age + ?", 1)。
 func (w *UpdateWrapper[T]) SetExpr(f Field[T], expr string, args ...any) *UpdateWrapper[T] {
 	c := w.res.resolve(f)
 	w.sets = append(w.sets, setClause{col: c.Name, expr: expr, args: args})
 	return w
 }
 
-// Incr 自增:SET col = col + n。列名来自字段选择器并在执行时经方言转义,
-// 无需手写列名(保留字列安全)。仅整型列;浮点用 SetExpr。
+// Incr 将整型字段自增 n，n 必须为正数。
 func (w *UpdateWrapper[T]) Incr(f Field[T], n int64) *UpdateWrapper[T] {
 	if n <= 0 {
 		panic("gorm_max: Incr 的 n 必须为正数(自减请用 Decr)")
@@ -632,9 +593,7 @@ func (w *UpdateWrapper[T]) Incr(f Field[T], n int64) *UpdateWrapper[T] {
 	return w
 }
 
-// Decr 自减:SET col = col - n。扣减到负数是被允许的;防负数请叠加自身条件:
-//
-//	m.Update(ctx, uw.Decr(fStock, 1).Ge(fStock, 1)) // 条件不满足时 0 行
+// Decr 将整型字段自减 n，n 必须为正数。
 func (w *UpdateWrapper[T]) Decr(f Field[T], n int64) *UpdateWrapper[T] {
 	if n <= 0 {
 		panic("gorm_max: Decr 的 n 必须为正数(自增请用 Incr)")
@@ -651,7 +610,7 @@ func (w *UpdateWrapper[T]) setsMap() map[string]any {
 	m := make(map[string]any, len(w.sets))
 	for _, s := range w.sets {
 		switch {
-		case s.incr != nil: // 列自引用:SET col = col ± n,列名经方言转义(保留字安全)
+		case s.incr != nil:
 			op := " + "
 			if s.incr.neg {
 				op = " - "
@@ -670,8 +629,7 @@ func (w *UpdateWrapper[T]) setsMap() map[string]any {
 	return m
 }
 
-// checkUpdateUsable 校验 wrapper 上没有 Update 路径无法翻译的子句。
-// Update 只翻译 WHERE(含嵌套分组),其余子句历史上被静默丢弃,现显式报错。
+// checkUpdateUsable 校验构造器未携带无法翻译到 UPDATE 语句的子句。
 func (w *UpdateWrapper[T]) checkUpdateUsable() error {
 	switch {
 	case len(w.joins) > 0, len(w.applies) > 0, w.limit != nil, w.offset != nil,
@@ -682,213 +640,153 @@ func (w *UpdateWrapper[T]) checkUpdateUsable() error {
 	return nil
 }
 
-// 条件方法重声明,保持链式返回 *UpdateWrapper[T](Go 方法不能带泛型参数,只能这样桥接)。
+// 以下方法桥接自内嵌的 QueryWrapper，以保证链式调用始终返回 *UpdateWrapper[T]。
+// 其中仅条件类方法（比较、模糊、集合、范围、分组、Or、Where）会参与 UPDATE 语句；
+// 其余子句无法翻译到 UPDATE，调用 Mapper.Update 时将返回 ErrUpdateClauseIgnored。
 
+// Eq 添加等于条件。
 func (w *UpdateWrapper[T]) Eq(f Field[T], v any) *UpdateWrapper[T] {
 	w.QueryWrapper.Eq(f, v)
 	return w
 }
 
+// Ne 添加不等于条件。
 func (w *UpdateWrapper[T]) Ne(f Field[T], v any) *UpdateWrapper[T] {
 	w.QueryWrapper.Ne(f, v)
 	return w
 }
 
+// Gt 添加大于条件。
 func (w *UpdateWrapper[T]) Gt(f Field[T], v any) *UpdateWrapper[T] {
 	w.QueryWrapper.Gt(f, v)
 	return w
 }
 
+// Ge 添加大于等于条件。
 func (w *UpdateWrapper[T]) Ge(f Field[T], v any) *UpdateWrapper[T] {
 	w.QueryWrapper.Ge(f, v)
 	return w
 }
 
+// Lt 添加小于条件。
 func (w *UpdateWrapper[T]) Lt(f Field[T], v any) *UpdateWrapper[T] {
 	w.QueryWrapper.Lt(f, v)
 	return w
 }
 
+// Le 添加小于等于条件。
 func (w *UpdateWrapper[T]) Le(f Field[T], v any) *UpdateWrapper[T] {
 	w.QueryWrapper.Le(f, v)
 	return w
 }
 
+// Like 添加包含匹配条件（LIKE '%kw%'）。
 func (w *UpdateWrapper[T]) Like(f Field[T], kw string) *UpdateWrapper[T] {
 	w.QueryWrapper.Like(f, kw)
 	return w
 }
 
+// NotLike 添加反向包含匹配条件（NOT LIKE '%kw%'）。
 func (w *UpdateWrapper[T]) NotLike(f Field[T], kw string) *UpdateWrapper[T] {
 	w.QueryWrapper.NotLike(f, kw)
 	return w
 }
 
+// In 添加 IN 条件，vals 不能为空。
 func (w *UpdateWrapper[T]) In(f Field[T], vals ...any) *UpdateWrapper[T] {
 	w.QueryWrapper.In(f, vals...)
 	return w
 }
 
+// NotIn 添加 NOT IN 条件，vals 不能为空。
 func (w *UpdateWrapper[T]) NotIn(f Field[T], vals ...any) *UpdateWrapper[T] {
 	w.QueryWrapper.NotIn(f, vals...)
 	return w
 }
 
+// Between 添加区间条件（BETWEEN a AND b，闭区间）。
 func (w *UpdateWrapper[T]) Between(f Field[T], a, b any) *UpdateWrapper[T] {
 	w.QueryWrapper.Between(f, a, b)
 	return w
 }
 
+// NotBetween 添加反向区间条件（NOT BETWEEN a AND b）。
 func (w *UpdateWrapper[T]) NotBetween(f Field[T], a, b any) *UpdateWrapper[T] {
 	w.QueryWrapper.NotBetween(f, a, b)
 	return w
 }
 
+// IsNull 添加 IS NULL 条件。
 func (w *UpdateWrapper[T]) IsNull(f Field[T]) *UpdateWrapper[T] {
 	w.QueryWrapper.IsNull(f)
 	return w
 }
 
+// IsNotNull 添加 IS NOT NULL 条件。
 func (w *UpdateWrapper[T]) IsNotNull(f Field[T]) *UpdateWrapper[T] {
 	w.QueryWrapper.IsNotNull(f)
 	return w
 }
 
-// Or 下一个条件改用 OR 连接。
+// Or 将下一个条件改为 OR 连接。
 func (w *UpdateWrapper[T]) Or() *UpdateWrapper[T] {
 	w.QueryWrapper.Or()
 	return w
 }
 
-// LikeLeft 左模糊(后缀匹配,% 在左侧,同 MP likeLeft)。
+// LikeLeft 添加后缀匹配条件（LIKE '%suffix'）。
 func (w *UpdateWrapper[T]) LikeLeft(f Field[T], suffix string) *UpdateWrapper[T] {
 	w.QueryWrapper.LikeLeft(f, suffix)
 	return w
 }
 
-// LikeRight 右模糊(前缀匹配,% 在右侧,同 MP likeRight)。
+// LikeRight 添加前缀匹配条件（LIKE 'prefix%'）。
 func (w *UpdateWrapper[T]) LikeRight(f Field[T], prefix string) *UpdateWrapper[T] {
 	w.QueryWrapper.LikeRight(f, prefix)
 	return w
 }
 
-// Select 指定查询列。注意:该子句无法翻译进 UPDATE,Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) Select(fs ...Field[T]) *UpdateWrapper[T] {
-	w.QueryWrapper.Select(fs...)
-	return w
-}
-
-// SelectF 按字段句柄指定投影列。注意:同 Select,Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) SelectF(fs ...FieldRef) *UpdateWrapper[T] {
-	w.QueryWrapper.SelectF(fs...)
-	return w
-}
-
-// OrderByAsc 升序排序。注意:UPDATE 语句无 ORDER BY,Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) OrderByAsc(f Field[T]) *UpdateWrapper[T] {
-	w.QueryWrapper.OrderByAsc(f)
-	return w
-}
-
-// OrderByDesc 降序排序。注意:同 OrderByAsc。
-func (w *UpdateWrapper[T]) OrderByDesc(f Field[T]) *UpdateWrapper[T] {
-	w.QueryWrapper.OrderByDesc(f)
-	return w
-}
-
-// Order 挂载排序项(类型化)。注意:同 OrderByAsc。
-func (w *UpdateWrapper[T]) Order(ords ...Order) *UpdateWrapper[T] {
-	w.QueryWrapper.Order(ords...)
-	return w
-}
-
-// GroupBy 分组。注意:UPDATE 语句无 GROUP BY,Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) GroupBy(fs ...Field[T]) *UpdateWrapper[T] {
-	w.QueryWrapper.GroupBy(fs...)
-	return w
-}
-
-// Having 手写 HAVING 片段。注意:Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) Having(sql string, args ...any) *UpdateWrapper[T] {
-	w.QueryWrapper.Having(sql, args...)
-	return w
-}
-
-// Joins 原生 JOIN 片段透传。注意:UPDATE 不翻译该子句,会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) Joins(joinSQL string, args ...any) *UpdateWrapper[T] {
-	w.QueryWrapper.Joins(joinSQL, args...)
-	return w
-}
-
-// Preload 关联预载。注意:Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) Preload(assoc string, args ...any) *UpdateWrapper[T] {
-	w.QueryWrapper.Preload(assoc, args...)
-	return w
-}
-
-// Distinct 去重。注意:Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) Distinct(fs ...Field[T]) *UpdateWrapper[T] {
-	w.QueryWrapper.Distinct(fs...)
-	return w
-}
-
-// Limit 行数上限。注意:UPDATE 语句一般无 LIMIT,Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) Limit(n int64) *UpdateWrapper[T] {
-	w.QueryWrapper.Limit(n)
-	return w
-}
-
-// Offset 跳过行数。注意:Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) Offset(n int64) *UpdateWrapper[T] {
-	w.QueryWrapper.Offset(n)
-	return w
-}
-
-// ForUpdate 行级排他锁。注意:仅对 SELECT 有意义,Update 会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) ForUpdate(opts ...LockOption) *UpdateWrapper[T] {
-	w.QueryWrapper.ForUpdate(opts...)
-	return w
-}
-
-// ForShare 行级共享锁。注意:同 ForUpdate。
-func (w *UpdateWrapper[T]) ForShare(opts ...LockOption) *UpdateWrapper[T] {
-	w.QueryWrapper.ForShare(opts...)
-	return w
-}
-
-// Apply 直接操作 *gorm.DB。注意:Update 不执行该回调,会报 ErrUpdateClauseIgnored。
-func (w *UpdateWrapper[T]) Apply(fn func(*gorm.DB) *gorm.DB) *UpdateWrapper[T] {
-	w.QueryWrapper.Apply(fn)
-	return w
-}
-
-// AndSub 嵌套 AND 分组。
+// AndSub 添加 AND 嵌套分组。
 func (w *UpdateWrapper[T]) AndSub(build func(*QueryWrapper[T]) *QueryWrapper[T]) *UpdateWrapper[T] {
 	w.QueryWrapper.AndSub(build)
 	return w
 }
 
-// OrSub 嵌套 OR 分组。
+// OrSub 添加 OR 嵌套分组。
 func (w *UpdateWrapper[T]) OrSub(build func(*QueryWrapper[T]) *QueryWrapper[T]) *UpdateWrapper[T] {
 	w.QueryWrapper.OrSub(build)
 	return w
 }
 
-// NotSub 嵌套 NOT 分组。
+// NotSub 添加取反的嵌套分组，组内条件以 AND 连接：NOT (a AND b)。
 func (w *UpdateWrapper[T]) NotSub(build func(*QueryWrapper[T]) *QueryWrapper[T]) *UpdateWrapper[T] {
 	w.QueryWrapper.NotSub(build)
 	return w
 }
 
-// Clone 深拷贝更新构造器(含 SET 与条件,语义同 QueryWrapper.Clone)。
+// Where 挂载类型化条件节点，语义同 QueryWrapper.Where。
+func (w *UpdateWrapper[T]) Where(conds ...Cond) *UpdateWrapper[T] {
+	w.QueryWrapper.Where(conds...)
+	return w
+}
+
+// SetItems 挂载类型化赋值项，可与 Set、SetExpr、Incr、Decr 混用。
+func (w *UpdateWrapper[T]) SetItems(items ...SetItem) *UpdateWrapper[T] {
+	for _, it := range items {
+		w.sets = append(w.sets, setClause{col: it.col, val: it.val, incr: it.incr})
+	}
+	return w
+}
+
+// Clone 返回更新构造器的深拷贝，包含 SET 与全部条件。
 func (w *UpdateWrapper[T]) Clone() *UpdateWrapper[T] {
 	clone := &UpdateWrapper[T]{QueryWrapper: *w.QueryWrapper.Clone()}
 	if len(w.sets) > 0 {
 		clone.sets = make([]setClause, len(w.sets))
 		for i, s := range w.sets {
 			s2 := s
-			s2.args = cloneSlice(s.args)          // args 切片独立
-			if s.incr != nil {                     // incr 指针独立,避免后续共享
+			s2.args = cloneSlice(s.args)
+			if s.incr != nil {
 				inc := *s.incr
 				s2.incr = &inc
 			}
@@ -898,55 +796,136 @@ func (w *UpdateWrapper[T]) Clone() *UpdateWrapper[T] {
 	return clone
 }
 
-// Where 挂载公开条件节点(语义同 QueryWrapper.Where)。
-func (w *UpdateWrapper[T]) Where(conds ...Cond) *UpdateWrapper[T] {
-	w.QueryWrapper.Where(conds...)
+// Select 指定查询列。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Select(fs ...Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.Select(fs...)
 	return w
 }
 
-// SetItems 挂载类型化赋值项,与 Set/SetExpr/Incr/Decr 可混用:
-//
-//	uw.SetItems(f.NickName.SetTo("n"), f.Age.Incr(1))
-func (w *UpdateWrapper[T]) SetItems(items ...SetItem) *UpdateWrapper[T] {
-	for _, it := range items {
-		w.sets = append(w.sets, setClause{col: it.col, val: it.val, incr: it.incr})
-	}
+// SelectF 按类型化字段句柄指定查询列。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) SelectF(fs ...FieldRef) *UpdateWrapper[T] {
+	w.QueryWrapper.SelectF(fs...)
 	return w
 }
 
-// ---- 编译期类型校验的函数式写法(可选增强) ----
-// V 由闭包返回类型推断,值类型不匹配直接编译报错:
+// OrderByAsc 添加升序排序（不参与 Update 执行）。
+func (w *UpdateWrapper[T]) OrderByAsc(f Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.OrderByAsc(f)
+	return w
+}
+
+// OrderByDesc 添加降序排序（不参与 Update 执行）。
+func (w *UpdateWrapper[T]) OrderByDesc(f Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.OrderByDesc(f)
+	return w
+}
+
+// Order 挂载类型化排序项（不参与 Update 执行）。
+func (w *UpdateWrapper[T]) Order(ords ...Order) *UpdateWrapper[T] {
+	w.QueryWrapper.Order(ords...)
+	return w
+}
+
+// GroupBy 添加分组列。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) GroupBy(fs ...Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.GroupBy(fs...)
+	return w
+}
+
+// Having 添加原生 HAVING 片段。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Having(sql string, args ...any) *UpdateWrapper[T] {
+	w.QueryWrapper.Having(sql, args...)
+	return w
+}
+
+// Joins 添加原生 JOIN 子句。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Joins(joinSQL string, args ...any) *UpdateWrapper[T] {
+	w.QueryWrapper.Joins(joinSQL, args...)
+	return w
+}
+
+// Preload 添加关联预载。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Preload(assoc string, args ...any) *UpdateWrapper[T] {
+	w.QueryWrapper.Preload(assoc, args...)
+	return w
+}
+
+// Distinct 启用去重。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Distinct(fs ...Field[T]) *UpdateWrapper[T] {
+	w.QueryWrapper.Distinct(fs...)
+	return w
+}
+
+// Limit 限制返回行数。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Limit(n int64) *UpdateWrapper[T] {
+	w.QueryWrapper.Limit(n)
+	return w
+}
+
+// Offset 设置跳过的行数。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Offset(n int64) *UpdateWrapper[T] {
+	w.QueryWrapper.Offset(n)
+	return w
+}
+
+// ForUpdate 添加行级排他锁。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) ForUpdate(opts ...LockOption) *UpdateWrapper[T] {
+	w.QueryWrapper.ForUpdate(opts...)
+	return w
+}
+
+// ForShare 添加行级共享锁。该子句无法用于 Update，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) ForShare(opts ...LockOption) *UpdateWrapper[T] {
+	w.QueryWrapper.ForShare(opts...)
+	return w
+}
+
+// Apply 注册对底层 *gorm.DB 的自定义处理函数。该回调不会在 Update 中执行，调用时返回 ErrUpdateClauseIgnored。
+func (w *UpdateWrapper[T]) Apply(fn func(*gorm.DB) *gorm.DB) *UpdateWrapper[T] {
+	w.QueryWrapper.Apply(fn)
+	return w
+}
+
+// 以下为函数式条件写法：值类型 V 由选择器闭包的返回类型推断，类型不匹配时编译报错。例如：
 //
 //	gorm_max.Eq(w, func(u *User) string { return u.Name }, "tom")
 
+// Eq 添加等于条件（函数式写法，值类型编译期校验）。
 func Eq[T any, V any](w *QueryWrapper[T], sel func(*T) V, v V) *QueryWrapper[T] {
 	return w.add(" = ?", func(u *T) any { return sel(u) }, v)
 }
 
+// Ne 添加不等于条件（函数式写法，值类型编译期校验）。
 func Ne[T any, V any](w *QueryWrapper[T], sel func(*T) V, v V) *QueryWrapper[T] {
 	return w.add(" <> ?", func(u *T) any { return sel(u) }, v)
 }
 
+// Gt 添加大于条件（函数式写法，值类型编译期校验）。
 func Gt[T any, V any](w *QueryWrapper[T], sel func(*T) V, v V) *QueryWrapper[T] {
 	return w.add(" > ?", func(u *T) any { return sel(u) }, v)
 }
 
+// Ge 添加大于等于条件（函数式写法，值类型编译期校验）。
 func Ge[T any, V any](w *QueryWrapper[T], sel func(*T) V, v V) *QueryWrapper[T] {
 	return w.add(" >= ?", func(u *T) any { return sel(u) }, v)
 }
 
+// Lt 添加小于条件（函数式写法，值类型编译期校验）。
 func Lt[T any, V any](w *QueryWrapper[T], sel func(*T) V, v V) *QueryWrapper[T] {
 	return w.add(" < ?", func(u *T) any { return sel(u) }, v)
 }
 
+// Le 添加小于等于条件（函数式写法，值类型编译期校验）。
 func Le[T any, V any](w *QueryWrapper[T], sel func(*T) V, v V) *QueryWrapper[T] {
 	return w.add(" <= ?", func(u *T) any { return sel(u) }, v)
 }
 
+// Like 添加包含匹配条件（函数式写法，值类型编译期校验）。
 func Like[T any, V any](w *QueryWrapper[T], sel func(*T) V, kw string) *QueryWrapper[T] {
 	return w.add(" LIKE ?", func(u *T) any { return sel(u) }, "%"+kw+"%")
 }
 
+// In 添加 IN 条件（函数式写法，值类型编译期校验）。
 func In[T any, V any](w *QueryWrapper[T], sel func(*T) V, vals ...V) *QueryWrapper[T] {
 	anyVals := make([]any, len(vals))
 	for i, v := range vals {

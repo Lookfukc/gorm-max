@@ -12,13 +12,10 @@ import (
 	"github.com/Lookfukc/gorm-max/example/model"
 )
 
-// GenStatus 自定义命名类型:生成器应精确映射为 TypedField[GenStatus]。
 type GenStatus int
 
-// GenTag 自定义切片类型(unnamed 复合类型走 GenericField 的对照)。
 type GenTag []string
 
-// GenUser 测试模型,覆盖各字段类型映射分支。
 type GenUser struct {
 	ID        int64  `gorm:"primaryKey"`
 	Name      string `gorm:"size:64"`
@@ -29,8 +26,8 @@ type GenUser struct {
 	CreatedAt time.Time
 	DeletedAt gorm.DeletedAt `gorm:"index"`
 	Avatar    []byte
-	Tags      GenTag         `gorm:"serializer:json"` // 命名复合类型 → 精确到原类型
-	Extra     map[string]any `gorm:"serializer:json"` // unnamed 复合类型 → GenericField 兜底
+	Tags      GenTag         `gorm:"serializer:json"`
+	Extra     map[string]any `gorm:"serializer:json"`
 	Remark    string         `gorm:"column:remark"`
 }
 
@@ -49,19 +46,15 @@ func TestGenerateContent(t *testing.T) {
 		"gorm_max.Int64Field",
 		"gorm_max.StringField",
 		"gorm_max.IntField",
-		// 自定义命名类型 → 精确到原类型(含命名切片)
 		"gorm_max.TypedField[gormmaxgen.GenStatus]",
 		`gorm_max.NewTyped[gormmaxgen.GenStatus]("status")`,
 		"gorm_max.TypedField[gormmaxgen.GenTag]",
 		"Score     gorm_max.Float64Field",
 		"Active    gorm_max.BoolField",
-		// GORM 语义:time / bytes
 		"CreatedAt gorm_max.TimeField",
 		"DeletedAt gorm_max.TimeField",
 		"Avatar    gorm_max.BytesField",
-		// unnamed 复合类型兜底
 		"Extra     gorm_max.GenericField",
-		// 显式 column tag 生效
 		`gorm_max.NewString("remark")`,
 		"var GenUser = GenUserFields{",
 	} {
@@ -76,14 +69,13 @@ func TestGenerateDeterministic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build a: %v", err)
 	}
-	b, err := build(Config{Models: []any{&model.User{}, &GenUser{}}}) // 传入顺序不同
+	b, err := build(Config{Models: []any{&model.User{}, &GenUser{}}})
 	if err != nil {
 		t.Fatalf("build b: %v", err)
 	}
 	if string(a) != string(b) {
 		t.Fatal("相同模型集合的两次生成结果应完全一致(确定性输出)")
 	}
-	// 两模型都在,且按名排序(GenUser 在 User 前)
 	s := string(a)
 	if strings.Index(s, "var GenUser") > strings.Index(s, "var User") {
 		t.Error("模型应按类型名排序")
@@ -91,7 +83,6 @@ func TestGenerateDeterministic(t *testing.T) {
 }
 
 func TestGenerateSameTypeDedup(t *testing.T) {
-	// 同一模型重复传入:忽略,不报错
 	src, err := build(Config{Models: []any{&GenUser{}, &GenUser{}}})
 	if err != nil {
 		t.Fatalf("build: %v", err)
@@ -123,8 +114,6 @@ func TestGenerateErrors(t *testing.T) {
 	}
 }
 
-// TestExampleArtifactUpToDate 仓库内的 example/query/fields_gen.go 必须与当前生成器输出一致,
-// 防止生成器改动后示例产物过期(金样即真实产物)。
 func TestExampleArtifactUpToDate(t *testing.T) {
 	want, err := build(Config{Out: "query/fields_gen.go", Models: []any{&model.User{}}})
 	if err != nil {

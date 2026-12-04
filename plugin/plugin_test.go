@@ -58,7 +58,6 @@ func TestOptimisticLock(t *testing.T) {
 		t.Fatalf("insert: %v", err)
 	}
 
-	// 正常更新:version 1 → 2
 	u.Name = "a2"
 	n, err := m.UpdateByID(ctx, u)
 	if err != nil || n != 1 {
@@ -71,13 +70,13 @@ func TestOptimisticLock(t *testing.T) {
 		t.Fatalf("db 版本应为 2: %+v", got)
 	}
 
-	// 旧版本冲突:DB 已是 2,仍用 Version=1 提交
+	// 版本冲突
 	stale := &versionUser{ID: u.ID, Name: "a3", Version: 1}
 	if n, err := m.UpdateByID(ctx, stale); err != nil || n != 0 {
 		t.Fatalf("旧版本应更新 0 行: %v %d", err, n)
 	}
 
-	// 版本 0 视为未启用:不加锁,正常更新
+	// 版本为 0 时跳过乐观锁
 	plain := &versionUser{ID: u.ID, Name: "a4"}
 	if n, err := m.UpdateByID(ctx, plain); err != nil || n != 1 {
 		t.Fatalf("version=0 应跳过乐观锁: %v %d", err, n)
@@ -101,19 +100,18 @@ func TestTenant(t *testing.T) {
 	ctx1 := plugin.WithTenant(context.Background(), "t1")
 	ctx2 := plugin.WithTenant(context.Background(), "t2")
 
-	// 插入自动填充租户列
+	// 插入自动填充租户，显式赋值优先
 	if err := m.InsertBatch(ctx1, []*tenantOrder{{Amount: 1}, {Amount: 2}}); err != nil {
 		t.Fatalf("insertBatch: %v", err)
 	}
 	if err := m.Insert(ctx2, &tenantOrder{Amount: 3}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
-	// 显式赋值优先于自动填充
 	if err := m.Insert(ctx1, &tenantOrder{TenantID: "t9", Amount: 9}); err != nil {
 		t.Fatalf("insert explicit: %v", err)
 	}
 
-	// 查询按租户隔离(t1 自身 2 行;显式 t9 的行不属于 t1,不可见)
+	// 查询按租户隔离
 	rows1, err := m.SelectList(ctx1, nil)
 	if err != nil || len(rows1) != 2 {
 		t.Fatalf("t1 应查到 2 行: %v %d", err, len(rows1))
@@ -126,12 +124,11 @@ func TestTenant(t *testing.T) {
 	if rows2, _ := m.SelectList(ctx2, nil); len(rows2) != 1 || rows2[0].Amount != 3 {
 		t.Fatalf("t2 应查到 1 行: %+v", rows2)
 	}
-	// 无租户 ctx 不注入:能查全部
 	if all, _ := m.SelectList(context.Background(), nil); len(all) != 4 {
 		t.Fatalf("无租户应查到全部 4 行: %d", len(all))
 	}
 
-	// 更新限定租户
+	// 更新按租户隔离
 	n, err := m.Update(ctx2, m.NewUpdate().
 		Set(func(x *tenantOrder) any { return &x.Amount }, 30).
 		Eq(func(x *tenantOrder) any { return &x.Amount }, 3))
@@ -142,7 +139,7 @@ func TestTenant(t *testing.T) {
 		t.Fatalf("t1 数据不应被 t2 更新影响: %+v", got)
 	}
 
-	// 删除限定租户
+	// 删除按租户隔离
 	n, err = m.Delete(ctx1, m.NewQuery().Eq(func(x *tenantOrder) any { return &x.Amount }, 1))
 	if err != nil || n != 1 {
 		t.Fatalf("t1 delete: %v %d", err, n)
@@ -160,7 +157,6 @@ func TestTenantSkipTables(t *testing.T) {
 	m := gorm_max.NewMapper[tenantOrder](db)
 	ctx := plugin.WithTenant(context.Background(), "t1")
 
-	// 整表被跳过:不填充、不注入
 	if err := m.Insert(ctx, &tenantOrder{Amount: 1}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}

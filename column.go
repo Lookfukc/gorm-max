@@ -10,32 +10,31 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-// Column 字段选择器解析结果。
+// Column 表示模型字段解析后的列元信息。
 type Column struct {
-	Name      string       // DB 列名,如 nick_name
-	FieldName string       // Go 字段名,如 NickName
-	FieldType reflect.Type // 字段 Go 类型
+	Name      string       // 数据库列名
+	FieldName string       // 结构体字段名
+	FieldType reflect.Type // 字段类型
 }
 
-// resolver 每个模型类型构建一次,缓存复用。
 type resolver struct {
 	modelType reflect.Type
 	table     string
 	size      uintptr
-	fields    []*schema.Field // 仅含列字段(DBName 非空)
+	fields    []*schema.Field
 	pk        *schema.Field
-	offsets   map[uintptr]*schema.Field // 字段在结构体内的偏移 -> 字段(与分配无关,指针写法 O(1) 匹配)
+	offsets   map[uintptr]*schema.Field // 结构体相对偏移到字段的映射，用于指针选择器 O(1) 定位
 }
 
 type resolverKey struct {
 	t     reflect.Type
-	namer string // namer 实例区分标识:指针类型用地址,值类型用内容;不同配置绝不共用缓存
+	namer string
 }
 
-var resolverCache sync.Map // resolverKey -> *resolver
-
-// timeType time.Time 的反射类型(distinctOfType 哨兵生成用)
-var timeType = reflect.TypeOf(time.Time{})
+var (
+	resolverCache sync.Map // map[resolverKey]*resolver
+	timeType      = reflect.TypeOf(time.Time{})
+)
 
 func resolverOf[T any](namer schema.Namer) *resolver {
 	var zero T
@@ -55,11 +54,7 @@ func resolverOf[T any](namer schema.Namer) *resolver {
 	return r
 }
 
-// namerKey 生成 namer 的缓存区分标识。
-// 之前用 reflect.TypeOf(namer) 做 key:同类型不同配置的 NamingStrategy(如不同
-// TablePrefix)会命中同一个 resolver,导致表名/列名错乱。现改为:
-//   - 指针类型:类型 + 实例地址(同一 db.Config 共享实例,缓存依然命中);
-//   - 值类型:类型 + %#v 内容(同配置等价,可安全共用;不可比较类型退化为指针地址)。
+// namerKey 为命名策略生成缓存键，区分同类型但不同配置的 NamingStrategy。
 func namerKey(namer schema.Namer) string {
 	if namer == nil {
 		return ""
@@ -84,25 +79,21 @@ func buildResolver(t reflect.Type, namer schema.Namer) *resolver {
 	ctx := context.Background()
 	base := v.Addr().Pointer()
 	for _, f := range s.Fields {
-		if f.DBName == "" { // 跳过关联等无列字段
+		if f.DBName == "" {
 			continue
 		}
 		r.fields = append(r.fields, f)
-		// 偏移落在结构体内才登记;嵌入指针指向的外部分配由差分识别兜底
 		if fv := f.ReflectValueOf(ctx, v); fv.IsValid() && fv.CanAddr() {
 			if off := fv.Addr().Pointer(); off >= base && off-base < r.size {
-				r.offsets[off-base] = f // 零大小字段偏移可能重合,后者覆盖,可忽略
+				r.offsets[off-base] = f
 			}
 		}
 	}
 	return r
 }
 
-// resolve 把字段选择器闭包解析成列。
-// 两种闭包写法:
-//
-//	func(u *User) any { return &u.Name }  指针写法,地址直接命中,O(1)
-//	func(u *User) any { return u.Name }   值写法,逐字段差分识别
+// resolve 将字段选择器闭包解析为对应列。
+// 指针写法（return &u.Name）按内存偏移 O(1) 定位，值写法（return u.Name）回退至差分匹配。
 func (r *resolver) resolve(sel any) *Column {
 	if sel == nil {
 		panic("gorm_max: 字段选择器不能为空")
@@ -114,17 +105,12 @@ func (r *resolver) resolve(sel any) *Column {
 	if in := sv.Type().In(0); in.Kind() != reflect.Ptr || in.Elem() != r.modelType {
 		panic(fmt.Sprintf("gorm_max: 字段选择器参数 %v 与模型 %v 不匹配", in, r.modelType))
 	}
-	// 用自己的临时结构体让闭包"指认"字段
 	temp := reflect.New(r.modelType)
 	if out, ok := safeCall(sv, temp); ok {
 		if out.Kind() == reflect.Interface && !out.IsNil() {
-			out = out.Elem() // 闭包返回类型是 any,先取具体值
+			out = out.Elem()
 		}
 		if out.Kind() == reflect.Ptr && !out.IsNil() {
-			// 指针写法:返回 &u.Name,按结构体内相对偏移匹配,与具体分配无关。
-			// 不限定字段 Kind:struct 列字段(自定义时间类型如 type JSONTime time.Time 等)
-			// 同样按偏移识别;offsets 表只登记 DBName 非空的列字段,关联字段天然不会误命中,
-			// 指向结构体外部的指针偏移溢出不命中,均安全落到差分识别。
 			if off := out.Pointer() - temp.Pointer(); off < r.size {
 				if f, hit := r.offsets[off]; hit {
 					return columnOf(f)
@@ -138,7 +124,7 @@ func (r *resolver) resolve(sel any) *Column {
 	panic("gorm_max: 无法识别字段选择器,请确认闭包读写的是模型自身的列字段")
 }
 
-// diffMatch 差分识别:逐字段注入互不相同的哨兵值,观察闭包输出是否变化。
+// diffMatch 通过向各字段注入不同哨兵值并比较闭包返回值来定位字段。
 func (r *resolver) diffMatch(sel any) *schema.Field {
 	sv := reflect.ValueOf(sel)
 	var hits []*schema.Field
@@ -163,7 +149,6 @@ func (r *resolver) diffMatch(sel any) *schema.Field {
 	}
 }
 
-// safeCall 调用闭包;内部 panic(如解引用 nil 字段)视为不匹配。
 func safeCall(fn, arg reflect.Value) (out reflect.Value, ok bool) {
 	defer func() {
 		if recover() != nil {
@@ -178,7 +163,7 @@ func columnOf(f *schema.Field) *Column {
 	return &Column{Name: f.DBName, FieldName: f.Name, FieldType: f.FieldType}
 }
 
-// pkValue 取主键值,零值返回 false。
+// pkValue 提取实体主键值，主键为零值或未定义时返回 false。
 func (r *resolver) pkValue(entity any) (any, bool) {
 	if r.pk == nil || entity == nil {
 		return nil, false
@@ -210,7 +195,7 @@ func applyDistinct(v reflect.Value, f *schema.Field, n int) bool {
 	return true
 }
 
-// distinctOfType 生成某类型第 n 个互不相同的哨兵值。
+// distinctOfType 为指定类型构造第 n 个互异的哨兵值，供差分匹配使用。
 func distinctOfType(t reflect.Type, n int) (reflect.Value, bool) {
 	switch t.Kind() {
 	case reflect.String:
@@ -236,12 +221,10 @@ func distinctOfType(t reflect.Type, n int) (reflect.Value, bool) {
 		if t == timeType {
 			return reflect.ValueOf(time.Unix(int64(n), 0).UTC()), true
 		}
-		// 命名时间类型(如 type JSONTime time.Time):底层与 time.Time 一致(结构体转换
-		// 要求底层相同),哨兵值经 Convert 落到目标类型,差分识别即可生效
 		if t.ConvertibleTo(timeType) {
 			return reflect.ValueOf(time.Unix(int64(n), 0).UTC()).Convert(t), true
 		}
-		for i := 0; i < t.NumField(); i++ { // 用首个可差分的导出字段区分
+		for i := 0; i < t.NumField(); i++ {
 			if !t.Field(i).IsExported() {
 				continue
 			}

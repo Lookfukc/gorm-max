@@ -8,17 +8,17 @@ import (
 	"gorm.io/gorm/schema"
 )
 
+// 预定义错误。
 var (
-	ErrRecordNotFound    = gorm.ErrRecordNotFound
-	ErrFullTableUpdate   = errors.New("gorm_max: 更新缺少 WHERE 条件(全表更新请用 WithAllowFullTable)")
-	ErrFullTableDelete   = errors.New("gorm_max: 删除缺少 WHERE 条件(全表删除请用 WithAllowFullTable)")
-	ErrPrimaryKeyMissing = errors.New("gorm_max: 主键未设置")
-	ErrNoSetClause       = errors.New("gorm_max: 缺少 SET 字段,请先调用 Set/SetExpr")
-	// ErrUpdateClauseIgnored UpdateWrapper 上携带了 Update 路径无法翻译的子句。
-	// 之前这些子句被静默丢弃(joins/applies/limit 等"以为生效实则没有"),现改为显式报错。
+	ErrRecordNotFound      = gorm.ErrRecordNotFound
+	ErrFullTableUpdate     = errors.New("gorm_max: 更新缺少 WHERE 条件(全表更新请用 WithAllowFullTable)")
+	ErrFullTableDelete     = errors.New("gorm_max: 删除缺少 WHERE 条件(全表删除请用 WithAllowFullTable)")
+	ErrPrimaryKeyMissing   = errors.New("gorm_max: 主键未设置")
+	ErrNoSetClause         = errors.New("gorm_max: 缺少 SET 字段,请先调用 Set/SetExpr")
 	ErrUpdateClauseIgnored = errors.New("gorm_max: Update 不支持 wrapper 上的 joins/applies/limit/offset/group/having/preload/lock/select 子句,请改用 Mapper.DB 手写该语句")
 )
 
+// MapperOption 用于配置 Mapper 实例。
 type MapperOption func(*mapperConfig)
 
 type mapperConfig struct {
@@ -26,23 +26,24 @@ type mapperConfig struct {
 	namer          schema.Namer
 }
 
-// WithAllowFullTable 允许无 WHERE 的全表更新/删除,默认禁止。
+// WithAllowFullTable 允许执行无 WHERE 条件的全表更新与删除。
 func WithAllowFullTable() MapperOption {
 	return func(c *mapperConfig) { c.allowFullTable = true }
 }
 
-// WithNamer 覆盖列名/表名命名策略,默认取 db 配置,再退到 snake_case。
+// WithNamer 指定表名与列名的命名策略；未指定时沿用 *gorm.DB 配置，默认 snake_case。
 func WithNamer(n schema.Namer) MapperOption {
 	return func(c *mapperConfig) { c.namer = n }
 }
 
-// Mapper 泛型 CRUD 门面。db 只存"工厂",每次执行派生新 session,避免链式污染。
+// Mapper 提供模型 T 的泛型 CRUD 能力，每次执行均基于独立 GORM 会话，可安全并发复用。
 type Mapper[T any] struct {
 	db  *gorm.DB
 	res *resolver
 	cfg mapperConfig
 }
 
+// NewMapper 创建绑定到指定 *gorm.DB 的泛型 Mapper。
 func NewMapper[T any](db *gorm.DB, opts ...MapperOption) *Mapper[T] {
 	var cfg mapperConfig
 	for _, o := range opts {
@@ -50,36 +51,30 @@ func NewMapper[T any](db *gorm.DB, opts ...MapperOption) *Mapper[T] {
 	}
 	namer := cfg.namer
 	if namer == nil {
-		namer = db.Config.NamingStrategy // 可能为 nil,resolver 会退到默认
+		namer = db.Config.NamingStrategy
 	}
 	return &Mapper[T]{db: db, res: resolverOf[T](namer), cfg: cfg}
 }
 
-// NewQuery 使用 Mapper 命名策略的查询构造器(与库配置保持一致)。
+// NewQuery 创建继承当前 Mapper 命名策略的查询条件构造器。
 func (m *Mapper[T]) NewQuery() *QueryWrapper[T] {
 	return &QueryWrapper[T]{res: m.res}
 }
 
-// NewUpdate 使用 Mapper 命名策略的更新构造器。
+// NewUpdate 创建继承当前 Mapper 命名策略的更新条件构造器。
 func (m *Mapper[T]) NewUpdate() *UpdateWrapper[T] {
 	return &UpdateWrapper[T]{QueryWrapper: QueryWrapper[T]{res: m.res}}
 }
 
-// Tx 返回绑定到事务的 Mapper(在 db.Transaction 回调里使用)。
+// Tx 返回绑定到事务 tx 的 Mapper 副本。
 func (m *Mapper[T]) Tx(tx *gorm.DB) *Mapper[T] {
 	clone := *m
 	clone.db = tx
 	return &clone
 }
 
-// Transaction 事务糖:开启事务并以绑定该事务的 Mapper 执行回调,
-// 回调返回 error 自动回滚、nil 自动提交(panic 同样回滚后继续上抛),支持嵌套(内部 SavePoint)。
-//
-//	err := m.Transaction(ctx, func(tx *Mapper[User]) error {
-//		return tx.Insert(ctx, u)
-//	})
-//
-// 注意:回调内所有操作必须走 tx 参数,混用外层 Mapper 的语句会脱离事务。
+// Transaction 在事务中执行 fn，返回 error 或发生 panic 时自动回滚，支持嵌套事务（SavePoint）。
+// 回调内应使用入参 tx 执行数据库操作。
 func (m *Mapper[T]) Transaction(ctx context.Context, fn func(tx *Mapper[T]) error) error {
 	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return fn(m.Tx(tx))
@@ -90,13 +85,10 @@ func (m *Mapper[T]) session(ctx context.Context) *gorm.DB {
 	return m.db.Session(&gorm.Session{NewDB: true}).WithContext(ctx).Model(new(T))
 }
 
-// fullSession 允许全表更新/删除的会话(放开 gorm 的 AllowGlobalUpdate 防呆;
-// 此前仅放开了本库的开关,gorm 层仍会拒绝,导致 WithAllowFullTable 实际不生效)。
 func (m *Mapper[T]) fullSession(ctx context.Context) *gorm.DB {
 	return m.db.Session(&gorm.Session{NewDB: true, AllowGlobalUpdate: true}).WithContext(ctx).Model(new(T))
 }
 
-// whereSQL 取 wrapper 的 WHERE 片段,执行时注入方言转义。
 func (m *Mapper[T]) whereSQL(w *QueryWrapper[T]) (string, []any) {
 	if w == nil {
 		return "", nil
@@ -105,7 +97,6 @@ func (m *Mapper[T]) whereSQL(w *QueryWrapper[T]) (string, []any) {
 	return w.buildSQL()
 }
 
-// apply 把 wrapper 翻译到 gorm 链上。
 func (m *Mapper[T]) apply(s *gorm.DB, w *QueryWrapper[T]) *gorm.DB {
 	if w == nil {
 		return s
@@ -146,12 +137,12 @@ func (m *Mapper[T]) apply(s *gorm.DB, w *QueryWrapper[T]) *gorm.DB {
 	return s
 }
 
-// ---- 写 ----
-
+// Insert 插入单条记录。
 func (m *Mapper[T]) Insert(ctx context.Context, entity *T) error {
 	return m.session(ctx).Create(entity).Error
 }
 
+// InsertBatch 批量插入记录，默认每批 500 条。
 func (m *Mapper[T]) InsertBatch(ctx context.Context, entities []*T, batchSize ...int) error {
 	if len(entities) == 0 {
 		return nil
@@ -163,20 +154,22 @@ func (m *Mapper[T]) InsertBatch(ctx context.Context, entities []*T, batchSize ..
 	return m.session(ctx).CreateInBatches(entities, size).Error
 }
 
+// UpdateByID 按实体主键更新非零值字段，主键为零值时返回 ErrPrimaryKeyMissing。
 func (m *Mapper[T]) UpdateByID(ctx context.Context, entity *T) (int64, error) {
 	if _, ok := m.res.pkValue(entity); !ok {
 		return 0, ErrPrimaryKeyMissing
 	}
-	// entity 直接作为 dest:gorm 会用它自带的主键做 WHERE,并跳过零值字段
 	s := m.db.Session(&gorm.Session{NewDB: true}).WithContext(ctx).Updates(entity)
 	return s.RowsAffected, s.Error
 }
 
+// Update 按 UpdateWrapper 构造的 SET 与 WHERE 子句更新记录，支持写入零值与表达式。
+// 未设置 WHERE 条件且未启用 WithAllowFullTable 时返回 ErrFullTableUpdate。
 func (m *Mapper[T]) Update(ctx context.Context, uw *UpdateWrapper[T]) (int64, error) {
 	if err := uw.checkUpdateUsable(); err != nil {
 		return 0, err
 	}
-	uw.dialect = m.db.Dialector // SET 表达式的列名转义依赖方言,须先于 setsMap
+	uw.dialect = m.db.Dialector
 	sets := uw.setsMap()
 	if len(sets) == 0 {
 		return 0, ErrNoSetClause
@@ -195,11 +188,13 @@ func (m *Mapper[T]) Update(ctx context.Context, uw *UpdateWrapper[T]) (int64, er
 	return s.RowsAffected, s.Error
 }
 
+// DeleteByID 按主键删除记录；模型包含软删字段时自动执行逻辑删除。
 func (m *Mapper[T]) DeleteByID(ctx context.Context, id any) (int64, error) {
-	s := m.session(ctx).Delete(new(T), id) // 内联条件走主键
+	s := m.session(ctx).Delete(new(T), id)
 	return s.RowsAffected, s.Error
 }
 
+// Delete 按条件删除记录；未设置 WHERE 条件且未启用 WithAllowFullTable 时返回 ErrFullTableDelete。
 func (m *Mapper[T]) Delete(ctx context.Context, w *QueryWrapper[T]) (int64, error) {
 	sql, args := m.whereSQL(w)
 	var s *gorm.DB
@@ -215,16 +210,16 @@ func (m *Mapper[T]) Delete(ctx context.Context, w *QueryWrapper[T]) (int64, erro
 	return s.RowsAffected, s.Error
 }
 
-// ---- 读 ----
-
+// SelectByID 按主键查询单条记录，未找到时返回 ErrRecordNotFound。
 func (m *Mapper[T]) SelectByID(ctx context.Context, id any) (*T, error) {
 	var out T
 	if err := m.session(ctx).First(&out, id).Error; err != nil {
-		return nil, err // 未找到时为 gorm.ErrRecordNotFound
+		return nil, err
 	}
 	return &out, nil
 }
 
+// SelectOne 按条件查询单条记录（LIMIT 1），未找到时返回 ErrRecordNotFound。
 func (m *Mapper[T]) SelectOne(ctx context.Context, w *QueryWrapper[T]) (*T, error) {
 	var out T
 	if err := m.apply(m.session(ctx), w).Limit(1).Take(&out).Error; err != nil {
@@ -233,6 +228,7 @@ func (m *Mapper[T]) SelectOne(ctx context.Context, w *QueryWrapper[T]) (*T, erro
 	return &out, nil
 }
 
+// SelectList 按条件查询记录列表。
 func (m *Mapper[T]) SelectList(ctx context.Context, w *QueryWrapper[T]) ([]*T, error) {
 	var out []*T
 	if err := m.apply(m.session(ctx), w).Find(&out).Error; err != nil {
@@ -241,30 +237,30 @@ func (m *Mapper[T]) SelectList(ctx context.Context, w *QueryWrapper[T]) ([]*T, e
 	return out, nil
 }
 
+// SelectCount 统计满足条件的记录数。
 func (m *Mapper[T]) SelectCount(ctx context.Context, w *QueryWrapper[T]) (int64, error) {
 	var n int64
 	err := m.apply(m.session(ctx), w).Count(&n).Error
 	return n, err
 }
 
-// Exists 是否存在匹配记录。
+// Exists 判断是否存在满足条件的记录。
 func (m *Mapper[T]) Exists(ctx context.Context, w *QueryWrapper[T]) (bool, error) {
 	n, err := m.SelectCount(ctx, w)
 	return n > 0, err
 }
 
-// DB 返回模型作用域的全新 gorm 会话,用于 wrapper 覆盖不到的复杂查询
-// (join/窗口函数/CTE/聚合扫描等)。每次调用都是独立会话,返回值请勿保存复用。
-// 注意:此逃逸口不经过库的防全表防呆,注册了多租户插件时也不会注入租户条件。
+// DB 返回绑定当前模型的独立 *gorm.DB 会话，用于执行原生 GORM 查询。
 func (m *Mapper[T]) DB(ctx context.Context) *gorm.DB {
 	return m.db.Session(&gorm.Session{NewDB: true}).WithContext(ctx).Model(new(T))
 }
 
+// SelectPage 执行分页查询，返回总数、页数与当前页记录。
 func (m *Mapper[T]) SelectPage(ctx context.Context, w *QueryWrapper[T], p *Page) (*PageResult[T], error) {
 	if p == nil {
 		p = &Page{}
 	}
-	np := p.normalized() // Current<1 → 1;Size<1 → 默认 10(负数不再进 SQL)
+	np := p.normalized()
 	total, err := m.SelectCount(ctx, w)
 	if err != nil {
 		return nil, err

@@ -5,24 +5,18 @@ import (
 	"time"
 )
 
-// ---- 字段句柄 ----
-
-// FieldRef 类型化字段句柄的公共接口。M5b 生成器为每个模型产出字段句柄集,
-// 手写字段集同样使用本文件的类型与构造器。
+// FieldRef 定义类型化字段句柄的公共接口，供投影等接受任意类型字段的 API 使用。
 type FieldRef interface {
 	Column() string
 }
 
-// TypedField 类型化字段句柄:列名 + 值类型 V。
-// 方法产生公开条件节点(Cond)、赋值项(SetItem)与排序项(Order),
-// 值类型在编译期校验(如 IntField.Gt("abc") 无法编译)。
+// TypedField 绑定数据库列名与值类型 V，提供编译期类型校验的条件、赋值与排序方法。
 type TypedField[V any] struct {
 	col string
 }
 
+// Column 返回绑定的数据库列名。
 func (f TypedField[V]) Column() string { return f.col }
-
-// ---- 条件方法 ----
 
 func (f TypedField[V]) cond(op string, vals ...any) Cond {
 	return Cond{op: op, col: f.col, vals: vals}
@@ -55,12 +49,10 @@ func (f TypedField[V]) NotIn(vals ...V) Cond {
 func (f TypedField[V]) Between(a, b V) Cond    { return f.cond(" BETWEEN ? AND ?", a, b) }
 func (f TypedField[V]) NotBetween(a, b V) Cond { return f.cond(" NOT BETWEEN ? AND ?", a, b) }
 
-// ---- 赋值方法(经 UpdateWrapper.SetItems 挂载) ----
-
-// SetTo 赋值:SET col = v。
+// SetTo 生成赋值项（SET col = v）。
 func (f TypedField[V]) SetTo(v V) SetItem { return SetItem{col: f.col, val: v} }
 
-// Incr 自增:SET col = col + n(列名经方言转义,保留字安全)。仅整型列。
+// Incr 生成整型自增赋值项（SET col = col + n），n 必须为正数。
 func (f TypedField[V]) Incr(n int64) SetItem {
 	if n <= 0 {
 		panic("gorm_max: Incr 的 n 必须为正数(自减请用 Decr)")
@@ -68,7 +60,7 @@ func (f TypedField[V]) Incr(n int64) SetItem {
 	return SetItem{col: f.col, incr: &incrAction{n: n}}
 }
 
-// Decr 自减:SET col = col - n。防负数请在 Where 里叠加自身条件。
+// Decr 生成整型自减赋值项（SET col = col - n），n 必须为正数。
 func (f TypedField[V]) Decr(n int64) SetItem {
 	if n <= 0 {
 		panic("gorm_max: Decr 的 n 必须为正数(自增请用 Incr)")
@@ -76,15 +68,13 @@ func (f TypedField[V]) Decr(n int64) SetItem {
 	return SetItem{col: f.col, incr: &incrAction{neg: true, n: n}}
 }
 
-// ---- 排序 ----
+// Asc 生成升序排序项。
+func (f TypedField[V]) Asc() Order { return Order{col: f.col} }
 
-func (f TypedField[V]) Asc() Order  { return Order{col: f.col} }
+// Desc 生成降序排序项。
 func (f TypedField[V]) Desc() Order { return Order{col: f.col, desc: true} }
 
-// ---- 具体字段类型与构造器 ----
-// M5b 生成器按模型列的 Go 类型选择字段类型;类型为定义类型(非别名),
-// 以便 StringField 等可以携带专属方法(Like 系)而不污染其他类型。
-
+// 内置具体字段类型，使用独立定义类型以便为特定类型（如 StringField）挂载专属方法。
 type (
 	StringField struct{ TypedField[string] }
 	IntField    struct{ TypedField[int] }
@@ -104,7 +94,7 @@ type (
 	BoolField    struct{ TypedField[bool] }
 	TimeField    struct{ TypedField[time.Time] }
 	BytesField   struct{ TypedField[[]byte] }
-	GenericField struct{ TypedField[any] } // 兜底:自定义类型/序列化字段
+	GenericField struct{ TypedField[any] }
 )
 
 func NewString(col string) StringField   { return StringField{TypedField[string]{col}} }
@@ -125,38 +115,38 @@ func NewTime(col string) TimeField       { return TimeField{TypedField[time.Time
 func NewBytes(col string) BytesField     { return BytesField{TypedField[[]byte]{col}} }
 func NewAny(col string) GenericField     { return GenericField{TypedField[any]{col}} }
 
-// NewTyped 任意自定义类型的字段句柄构造器(生成器对非预声明类型使用,精确到原类型):
-//
-//	var Status = gorm_max.NewTyped[model.Status]("status")
+// NewTyped 为自定义类型 V 构造类型化字段句柄。
 func NewTyped[V any](col string) TypedField[V] { return TypedField[V]{col: col} }
 
-// Like 系:仅字符串字段携带。
+// Like 构造包含匹配条件（LIKE '%kw%'）。
+func (f StringField) Like(kw string) Cond { return f.cond(" LIKE ?", "%"+kw+"%") }
 
-func (f StringField) Like(kw string) Cond          { return f.cond(" LIKE ?", "%"+kw+"%") }
-func (f StringField) NotLike(kw string) Cond       { return f.cond(" NOT LIKE ?", "%"+kw+"%") }
-func (f StringField) LikeLeft(suffix string) Cond  { return f.cond(" LIKE ?", "%"+suffix) }
+// NotLike 构造反向包含匹配条件（NOT LIKE '%kw%'）。
+func (f StringField) NotLike(kw string) Cond { return f.cond(" NOT LIKE ?", "%"+kw+"%") }
+
+// LikeLeft 构造后缀匹配条件（LIKE '%suffix'）。
+func (f StringField) LikeLeft(suffix string) Cond { return f.cond(" LIKE ?", "%"+suffix) }
+
+// LikeRight 构造前缀匹配条件（LIKE 'prefix%'）。
 func (f StringField) LikeRight(prefix string) Cond { return f.cond(" LIKE ?", prefix+"%") }
 
-// ---- 公开条件节点与组合子 ----
-
-// Cond 条件节点:字段方法产生叶子,And/Or/Not 组合分组,经 wrapper.Where 挂载。
-// 顶层平铺条件彼此 AND 连接;OR 接入的分组继续用 wrapper 的 OrSub(可与 Where 混用)。
+// Cond 表示类型化查询条件节点，由字段方法或 And/Or/Not 组合生成，通过 QueryWrapper.Where 挂载。
 type Cond struct {
 	op     string
 	col    string
 	vals   []any
-	join   logic // 分组内子条件的连接方式(Or 组为 OR,其余 AND)
+	join   logic
 	negate bool
 	sub    []Cond
 }
 
-// Or 组内 OR 连接、整体 AND 接入:a AND (b OR c)。
+// Or 将多个条件以 OR 连接为一个分组。
 func Or(conds ...Cond) Cond { return groupCond(logicOr, false, conds) }
 
-// And 显式分组(组内 AND)。平铺时与直接传入 Where 等价;深层嵌套时用于表达结构。
+// And 将多个条件以 AND 连接为一个显式分组。
 func And(conds ...Cond) Cond { return groupCond(logicAnd, false, conds) }
 
-// Not 组内 AND 连接并取反:NOT (a AND b)。
+// Not 将多个条件以 AND 连接并整体取反（NOT (...)）。
 func Not(conds ...Cond) Cond { return groupCond(logicAnd, true, conds) }
 
 func groupCond(join logic, negate bool, conds []Cond) Cond {
@@ -166,22 +156,18 @@ func groupCond(join logic, negate bool, conds []Cond) Cond {
 	return Cond{join: join, negate: negate, sub: conds}
 }
 
-// ---- 赋值项与排序项 ----
-
-// SetItem 类型化更新赋值项,由字段方法 SetTo/Incr/Decr 产生,经 UpdateWrapper.SetItems 挂载。
+// SetItem 表示类型化更新赋值项，通过 UpdateWrapper.SetItems 挂载。
 type SetItem struct {
 	col  string
 	val  any
 	incr *incrAction
 }
 
-// Order 排序项,由字段方法 Asc/Desc 产生,经 wrapper.Order 挂载。
+// Order 表示类型化排序项，通过 QueryWrapper.Order 挂载。
 type Order struct {
 	col  string
 	desc bool
 }
-
-// ---- 工具 ----
 
 func placeholders(n int) string {
 	return "(" + strings.TrimSuffix(strings.Repeat("?,", n), ",") + ")"

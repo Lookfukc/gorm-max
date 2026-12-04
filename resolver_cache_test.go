@@ -6,9 +6,6 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-// 缓存 key 回归:同类型不同配置的 NamingStrategy 绝不能共用 resolver。
-// 旧实现按 reflect.TypeOf(namer) 做 key,两个不同 TablePrefix 的策略
-// 会命中同一缓存,导致表名/列名错乱。
 func TestResolverCacheKeyDistinguishesNamerConfigs(t *testing.T) {
 	m1 := NewMapper[cacheModel](nil, WithNamer(schema.NamingStrategy{TablePrefix: "a_"}))
 	m2 := NewMapper[cacheModel](nil, WithNamer(schema.NamingStrategy{TablePrefix: "b_"}))
@@ -24,7 +21,6 @@ func TestResolverCacheKeyDistinguishesNamerConfigs(t *testing.T) {
 	}
 }
 
-// 同一 namer 实例(指针)重复构造 Mapper 应命中缓存。
 func TestResolverCacheHitsSameNamerInstance(t *testing.T) {
 	ns := &schema.NamingStrategy{TablePrefix: "c_"}
 	m1 := NewMapper[cacheModel](nil, WithNamer(ns))
@@ -34,7 +30,6 @@ func TestResolverCacheHitsSameNamerInstance(t *testing.T) {
 	}
 }
 
-// nil namer 与显式默认策略:内容等价的值类型 namer 可共用,nil 独立但表名一致。
 func TestResolverCacheValueNamerSameConfig(t *testing.T) {
 	m1 := NewMapper[cacheModel](nil, WithNamer(schema.NamingStrategy{}))
 	m2 := NewMapper[cacheModel](nil, WithNamer(schema.NamingStrategy{}))

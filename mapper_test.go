@@ -12,7 +12,6 @@ import (
 	"gorm.io/gorm"
 )
 
-// testUser 集成测试模型。
 type testUser struct {
 	ID    int64  `gorm:"primaryKey"`
 	Name  string `gorm:"size:64"`
@@ -66,8 +65,6 @@ var (
 	fAge   = func(u *testUser) any { return &u.Age }
 )
 
-// ---- CRUD 基础 ----
-
 func TestInsertAndSelectByID(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
@@ -92,7 +89,6 @@ func TestUpdateByIDSkipsZeroAndChecksPK(t *testing.T) {
 	svc := newSvc(t)
 	seed(ctx, t, svc)
 
-	// 零值字段 Age=0 应被跳过:age 保持 22
 	u := &testUser{ID: 2, Name: "atom2", Age: 0}
 	if n, err := svc.UpdateByID(ctx, u); err != nil || n != 1 {
 		t.Fatalf("update: %v %d", err, n)
@@ -102,7 +98,6 @@ func TestUpdateByIDSkipsZeroAndChecksPK(t *testing.T) {
 		t.Fatalf("零值应跳过: %+v", got)
 	}
 
-	// 主键缺失
 	if _, err := svc.UpdateByID(ctx, &testUser{Name: "x"}); !errors.Is(err, gorm_max.ErrPrimaryKeyMissing) {
 		t.Fatalf("应报 ErrPrimaryKeyMissing: %v", err)
 	}
@@ -117,49 +112,40 @@ func TestDeleteAndFullTableGuards(t *testing.T) {
 		t.Fatalf("delete by id: %v %d", err, n)
 	}
 
-	// 无 WHERE 的全表删除默认拒绝
 	if _, err := svc.Delete(ctx, nil); !errors.Is(err, gorm_max.ErrFullTableDelete) {
 		t.Fatalf("应报 ErrFullTableDelete: %v", err)
 	}
-	// WithAllowFullTable 放开
 	m := gorm_max.NewMapper[testUser](svc.DB(ctx), gorm_max.WithAllowFullTable())
 	if n, err := m.Delete(ctx, nil); err != nil || n != 3 {
 		t.Fatalf("allow full delete: %v %d", err, n)
 	}
 }
 
-// ---- Wrapper 条件 ----
-
 func TestWrapperConditions(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
 	seed(ctx, t, svc)
 
-	// Like
 	users, err := svc.SelectList(ctx, svc.Query().Like(fName, "tom"))
 	if err != nil || len(users) != 3 {
 		t.Fatalf("like tom: %v %d", err, len(users))
 	}
 
-	// In
 	users, err = svc.SelectList(ctx, svc.Query().In(fName, "tom", "jerry"))
 	if err != nil || len(users) != 2 {
 		t.Fatalf("in: %v %d", err, len(users))
 	}
 
-	// Between
 	users, err = svc.SelectList(ctx, svc.Query().Between(fAge, 20, 40))
 	if err != nil || len(users) != 2 {
 		t.Fatalf("between: %v %d", err, len(users))
 	}
 
-	// Or: age=11 OR age=44
 	users, err = svc.SelectList(ctx, svc.Query().Eq(fAge, 11).Or().Eq(fAge, 44))
 	if err != nil || len(users) != 2 {
 		t.Fatalf("or: %v %d", err, len(users))
 	}
 
-	// 嵌套取反:NOT (name LIKE 'tom%' AND age > 30) → tom/atom/jerry(tommy 被排除)
 	users, err = svc.SelectList(ctx, svc.Query().
 		NotSub(func(q *gorm_max.QueryWrapper[testUser]) *gorm_max.QueryWrapper[testUser] {
 			return q.LikeRight(fName, "tom").Gt(fAge, 30)
@@ -171,19 +157,16 @@ func TestWrapperConditions(t *testing.T) {
 		t.Fatalf("not sub: %d", len(users))
 	}
 
-	// OrderBy + Limit
 	users, err = svc.SelectList(ctx, svc.Query().OrderByDesc(fAge).Limit(2))
 	if err != nil || len(users) != 2 || users[0].Age != 44 {
 		t.Fatalf("order+limit: %v %+v", err, users)
 	}
 
-	// SelectOne
 	one, err := svc.SelectOne(ctx, svc.Query().Eq(fEmail, "tom@x.com"))
 	if err != nil || one.Name != "tom" {
 		t.Fatalf("select one: %v %+v", err, one)
 	}
 
-	// Count / Exists
 	if n, err := svc.SelectCount(ctx, svc.Query().Gt(fAge, 20)); err != nil || n != 3 {
 		t.Fatalf("count: %v %d", err, n)
 	}
@@ -192,13 +175,11 @@ func TestWrapperConditions(t *testing.T) {
 	}
 }
 
-// LikeLeft/LikeRight 语义对齐 MyBatis-Plus:likeLeft = %值(后缀),likeRight = 值%(前缀)。
 func TestLikeLeftRightSemantics(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
 	seed(ctx, t, svc)
 
-	// LikeLeft("tom") → LIKE '%tom':以 tom 结尾 → tom 与 atom 命中,tommy 不命中
 	users, err := svc.SelectList(ctx, svc.Query().LikeLeft(fName, "tom"))
 	if err != nil || len(users) != 2 {
 		t.Fatalf("like left: %v %d", err, len(users))
@@ -209,26 +190,21 @@ func TestLikeLeftRightSemantics(t *testing.T) {
 		}
 	}
 
-	// LikeRight("tom") → LIKE 'tom%':tom/tommy 命中
 	users, err = svc.SelectList(ctx, svc.Query().LikeRight(fName, "tom"))
 	if err != nil || len(users) != 2 {
 		t.Fatalf("like right: %v %+v", err, users)
 	}
 }
 
-// ---- Update wrapper ----
-
 func TestUpdateWrapper(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
 	seed(ctx, t, svc)
 
-	// Set + 条件
 	if n, err := svc.Update(ctx, svc.NewUpdate().Set(fName, "tom2").Eq(fID, 1)); err != nil || n != 1 {
 		t.Fatalf("update: %v %d", err, n)
 	}
 
-	// Incr / Decr
 	if n, err := svc.Update(ctx, svc.NewUpdate().Incr(fAge, 5).Eq(fID, 1)); err != nil || n != 1 {
 		t.Fatalf("incr: %v %d", err, n)
 	}
@@ -244,23 +220,18 @@ func TestUpdateWrapper(t *testing.T) {
 		t.Fatalf("decr 后应为 10: %d", got.Age)
 	}
 
-	// SetExpr
 	if _, err := svc.Update(ctx, svc.NewUpdate().SetExpr(fAge, "age + ?", 100).Eq(fID, 1)); err != nil {
 		t.Fatalf("set expr: %v", err)
 	}
 
-	// 缺 SET
 	if _, err := svc.Update(ctx, svc.NewUpdate().Eq(fID, 1)); !errors.Is(err, gorm_max.ErrNoSetClause) {
 		t.Fatalf("应报 ErrNoSetClause: %v", err)
 	}
 
-	// 无 WHERE 全表更新拒绝
 	if _, err := svc.Update(ctx, svc.NewUpdate().Set(fName, "x")); !errors.Is(err, gorm_max.ErrFullTableUpdate) {
 		t.Fatalf("应报 ErrFullTableUpdate: %v", err)
 	}
 
-	// Update 路径不可翻译的子句显式报错(旧版静默丢弃);
-	// 桥接方法返回 *UpdateWrapper,链式调用不断链
 	uw := svc.NewUpdate().Set(fName, "y")
 	uw.Joins("LEFT JOIN test_users t2 ON t2.id = test_users.id")
 	if _, err := svc.Update(ctx, uw); !errors.Is(err, gorm_max.ErrUpdateClauseIgnored) {
@@ -271,14 +242,13 @@ func TestUpdateWrapper(t *testing.T) {
 	}
 }
 
-// UpdateWrapper.Clone 深拷贝:克隆追加条件不影响原件的行为。
 func TestUpdateWrapperClone(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
 	seed(ctx, t, svc)
 
 	base := svc.NewUpdate().Set(fName, "cloned").Eq(fID, 1)
-	clone := base.Clone().Eq(fAge, 9999) // 克隆上追加永不命中的条件
+	clone := base.Clone().Eq(fAge, 9999)
 
 	if n, err := svc.Update(ctx, clone); err != nil || n != 0 {
 		t.Fatalf("克隆上的条件应生效(0 行): %v %d", err, n)
@@ -292,7 +262,6 @@ func TestUpdateWrapperClone(t *testing.T) {
 	}
 }
 
-// QueryWrapper.Clone:克隆追加条件不影响原件。
 func TestQueryWrapperClone(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
@@ -309,14 +278,11 @@ func TestQueryWrapperClone(t *testing.T) {
 	}
 }
 
-// ---- 分页 ----
-
 func TestSelectPage(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
 	seed(ctx, t, svc)
 
-	// 常规分页:第 2 页,每页 2 条,按 id 排序
 	res, err := svc.SelectPage(ctx, svc.Query().OrderByAsc(fID), &gorm_max.Page{Current: 2, Size: 2})
 	if err != nil {
 		t.Fatalf("page: %v", err)
@@ -325,33 +291,27 @@ func TestSelectPage(t *testing.T) {
 		t.Fatalf("page res: %+v", res)
 	}
 
-	// Size<=0 兜底默认 10(不再出现 Limit(0) 的空页矛盾)
 	res, err = svc.SelectPage(ctx, nil, &gorm_max.Page{Current: 1})
 	if err != nil || res.Size != gorm_max.DefaultPageSize || len(res.Records) != 4 {
 		t.Fatalf("default size: %v %+v", err, res)
 	}
 
-	// Current<1 与负数 Size 兜底,不进 SQL
 	res, err = svc.SelectPage(ctx, nil, &gorm_max.Page{Current: -3, Size: -1})
 	if err != nil || res.Current != 1 || res.Size != gorm_max.DefaultPageSize || len(res.Records) != 4 {
 		t.Fatalf("negative page: %v %+v", err, res)
 	}
 
-	// nil Page
 	res, err = svc.SelectPage(ctx, nil, nil)
 	if err != nil || len(res.Records) != 4 {
 		t.Fatalf("nil page: %v %+v", err, res)
 	}
 }
 
-// ---- Upsert ----
-
 func TestInsertOnConflict(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
 	seed(ctx, t, svc)
 
-	// DoNothing(零值):email 冲突忽略,RowsAffected 0
 	n, err := svc.InsertOnConflict(ctx, &testUser{Name: "dup", Email: "tom@x.com"}, gorm_max.ConflictAction{})
 	if err != nil || n != 0 {
 		t.Fatalf("do nothing: %v %d", err, n)
@@ -360,7 +320,6 @@ func TestInsertOnConflict(t *testing.T) {
 		t.Fatalf("行数不应增加: %d", c)
 	}
 
-	// UpdateFields:冲突时更新 name
 	n, err = svc.InsertOnConflict(ctx, &testUser{Name: "tom3", Email: "tom@x.com"}, gorm_max.ConflictAction{
 		UpdateFields: []any{fName},
 	})
@@ -375,12 +334,10 @@ func TestInsertOnConflict(t *testing.T) {
 		t.Fatalf("冲突不应新增行: %d", c)
 	}
 
-	// 互斥配置
 	if _, err := svc.InsertOnConflict(ctx, &testUser{}, gorm_max.ConflictAction{Ignore: true, UpdateAll: true}); !errors.Is(err, gorm_max.ErrConflictActionInvalid) {
 		t.Fatalf("应报 ErrConflictActionInvalid: %v", err)
 	}
 
-	// 批量 upsert:1 新增 + 1 冲突更新 = 2 行受影响
 	n, err = svc.InsertBatchOnConflict(ctx, []*testUser{
 		{Name: "new1", Email: "n1@x.com"},
 		{Name: "tom4", Email: "tom@x.com"},
@@ -389,8 +346,6 @@ func TestInsertOnConflict(t *testing.T) {
 		t.Fatalf("batch upsert: %v %d", err, n)
 	}
 }
-
-// ---- SaveOrUpdate ----
 
 func TestSaveOrUpdate(t *testing.T) {
 	ctx := context.Background()
@@ -408,8 +363,6 @@ func TestSaveOrUpdate(t *testing.T) {
 		t.Fatalf("应只有 1 行: %d", c)
 	}
 }
-
-// ---- 事务 ----
 
 func TestTransactionRollback(t *testing.T) {
 	ctx := context.Background()
@@ -433,8 +386,6 @@ func TestTransactionRollback(t *testing.T) {
 	}
 }
 
-// ---- 类型化字段 API ----
-
 func TestTypedFieldAPI(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
@@ -446,7 +397,6 @@ func TestTypedFieldAPI(t *testing.T) {
 		qID   = gorm_max.NewInt64("id")
 	)
 
-	// name LIKE %tom% AND (age > 30):Or 分组整体 AND 接入 → 仅 tommy(44)
 	users, err := svc.SelectList(ctx, svc.Query().
 		Where(qName.Like("tom"), gorm_max.Or(qAge.Gt(30))).
 		Order(qID.Desc()))
@@ -457,7 +407,6 @@ func TestTypedFieldAPI(t *testing.T) {
 		t.Fatalf("order desc: %+v", users[0])
 	}
 
-	// SetItems 更新
 	n, err := svc.Update(ctx, svc.NewUpdate().SetItems(qAge.SetTo(99)).Where(qID.Eq(1)))
 	if err != nil || n != 1 {
 		t.Fatalf("set items: %v %d", err, n)
